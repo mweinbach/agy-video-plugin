@@ -542,7 +542,7 @@ interface CachedAudioStreamEntry {
   playEpoch: number;
 }
 
-const MAX_POOLED_AUDIO_STREAMS = 16;
+const MAX_POOLED_AUDIO_STREAMS = 6;
 
 /**
  * Real-time preview audio mixer synchronized with VideoEngine playback.
@@ -582,12 +582,19 @@ export class RealtimeAudioMixer {
     return this.ctx;
   }
 
-  private getAudioStream(assetId: string, url: string): CachedAudioStreamEntry | null {
+  private getAudioStream(
+    assetId: string,
+    url: string,
+    preloadMode: "auto" | "metadata" = "auto",
+  ): CachedAudioStreamEntry | null {
     if (typeof document === "undefined") return null;
     const existing = this.audioStreams.get(assetId);
     if (existing && existing.url === url) {
       this.audioStreams.delete(assetId);
       this.audioStreams.set(assetId, existing);
+      if (preloadMode === "auto" && existing.element.preload !== "auto") {
+        existing.element.preload = "auto";
+      }
       return existing;
     }
     if (existing) {
@@ -612,7 +619,7 @@ export class RealtimeAudioMixer {
 
     const audio = document.createElement("audio");
     audio.crossOrigin = "anonymous";
-    audio.preload = "auto";
+    audio.preload = preloadMode;
     audio.muted = true;
     audio.src = url;
     audio.load();
@@ -674,13 +681,15 @@ export class RealtimeAudioMixer {
     project: VideoProject,
     resolveMediaUrl: MediaUrlResolver,
   ): Promise<void> {
-    let budget = MAX_POOLED_AUDIO_STREAMS;
+    // Cap upfront audio metadata preload to 2 earliest assets so audio elements
+    // never compete with video range requests or SSE `/events` on HTTP/1.1.
+    let budget = 2;
     for (const asset of project.assets) {
       if (asset.kind !== "audio" || budget <= 0) continue;
       const url = resolveMediaUrl(asset);
       if (!url) continue;
       budget -= 1;
-      this.getAudioStream(asset.id, url);
+      this.getAudioStream(asset.id, url, "metadata");
     }
   }
 
@@ -766,7 +775,7 @@ export class RealtimeAudioMixer {
       const url = resolveMediaUrl(asset);
       if (!url) continue;
 
-      const entry = this.getAudioStream(asset.id, url);
+      const entry = this.getAudioStream(asset.id, url, "auto");
       if (!entry) continue;
       activeAssetIds.add(asset.id);
 

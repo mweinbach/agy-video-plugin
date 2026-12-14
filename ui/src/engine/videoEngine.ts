@@ -62,6 +62,9 @@ export class VideoEngine implements IVideoEngine {
   private renderSerial = 0;
   private exactRenderInFlight = false;
   private exactRenderQueued = false;
+  private queuedStrictSeek = false;
+  private activePassStrictSeek = false;
+  private hasPendingBufferFrame = false;
   private disposed = false;
   private previewQuality: PreviewQuality = "auto";
   private lastPreviewScale = 1;
@@ -110,7 +113,7 @@ export class VideoEngine implements IVideoEngine {
       !this.state.isPlaying &&
       (prevProject !== project || this.paintedProjectId !== project.id)
     ) {
-      void this.renderCurrentFrame(true);
+      void this.renderCurrentFrame(true, false);
     }
   }
 
@@ -120,7 +123,7 @@ export class VideoEngine implements IVideoEngine {
       this.paintedProjectId = null;
     }
     if (canvas && this.project && !this.state.isPlaying) {
-      void this.renderCurrentFrame(true);
+      void this.renderCurrentFrame(true, false);
     }
   }
 
@@ -128,7 +131,7 @@ export class VideoEngine implements IVideoEngine {
   setPreviewOptions(options: CompositorFrameOptions): void {
     this.previewOptions = { ...this.previewOptions, ...options };
     if (this.project && this.canvas && !this.state.isPlaying) {
-      void this.renderCurrentFrame(true);
+      void this.renderCurrentFrame(true, false);
     }
   }
 
@@ -148,7 +151,7 @@ export class VideoEngine implements IVideoEngine {
       );
     }
     if (this.project && this.canvas && !this.state.isPlaying) {
-      void this.renderCurrentFrame(true);
+      void this.renderCurrentFrame(true, false);
     }
   }
 
@@ -318,6 +321,8 @@ export class VideoEngine implements IVideoEngine {
     const shouldAbort = isAttachedPreview
       ? () => this.disposed || this.state.isPlaying || this.renderSerial !== mySerial
       : undefined;
+    const useStrictSeek = !isAttachedPreview || this.activePassStrictSeek;
+    let frameMediaReady = false;
 
     await renderFrameToCanvas(
       project,
@@ -329,10 +334,19 @@ export class VideoEngine implements IVideoEngine {
       {
         exactSeek: true,
         shouldAbort,
-        seekTimeoutMs: isAttachedPreview ? 650 : 1500,
+        seekTimeoutMs: isAttachedPreview ? 4000 : 2500,
+        seekToleranceSec: useStrictSeek ? 0.015 : 0.18,
+        preserveOnTransientBuffer:
+          isAttachedPreview && this.paintedProjectId === project.id,
+        onMediaReady: isAttachedPreview
+          ? () => this.handlePausedMediaReady()
+          : undefined,
+        onFrameStatus: (ready) => {
+          frameMediaReady = ready;
+        },
       },
     );
-    if (isAttachedPreview && !shouldAbort?.()) {
+    if (isAttachedPreview && !shouldAbort?.() && frameMediaReady) {
       this.paintedProjectId = project.id;
     }
   }
@@ -392,11 +406,18 @@ export class VideoEngine implements IVideoEngine {
     }
     this.renderSerial += 1;
     const wasPlaying = this.state.isPlaying;
+    const neededBufferPaint = this.hasPendingBufferFrame;
+    this.hasPendingBufferFrame = false;
     this.state.isPlaying = false;
     this.mediaPool.pauseAllVideos();
     this.audioMixer.stop();
     if (wasPlaying) {
       this.emitState();
+      // Preserve the crisp live frame already on canvas when pausing (zero seek / zero black flash!).
+      // Only trigger a paused render if the last live tick was waiting on a transient buffer.
+      if (neededBufferPaint && this.project && this.canvas && !this.disposed) {
+        void this.renderCurrentFrame(true, false);
+      }
     }
   }
 
@@ -418,7 +439,7 @@ export class VideoEngine implements IVideoEngine {
     } else {
       this.mediaPool.pauseAllVideos();
       this.audioMixer.stop();
-      await this.renderCurrentFrame(true);
+      await this.renderCurrentFrame(true, true);
     }
   }
 
@@ -656,7 +677,17 @@ export class VideoEngine implements IVideoEngine {
     );
     if (painted) {
       this.paintedProjectId = project.id;
+      this.hasPendingBufferFrame = false;
+    } else {
+      this.hasPendingBufferFrame = true;
     }
+  }
+
+  private handlePausedMediaReady(): void {
+    if (this.disposed || this.state.isPlaying || !this.project || !this.canvas) {
+      return;
+    }
+    void this.renderCurrentFrame(true, false);
   }
 
   private scheduleNextTick(): void {
@@ -696,7 +727,7 @@ export class VideoEngine implements IVideoEngine {
         this.state.currentTimeSec = duration;
         this.pause();
         this.emitState();
-        void this.renderCurrentFrame(true);
+        void this.renderCurrentFrame(true, false);
         return;
       }
 
@@ -707,7 +738,10 @@ export class VideoEngine implements IVideoEngine {
     });
   }
 
-  private async renderCurrentFrame(exactSeek: boolean): Promise<void> {
+  private async renderCurrentFrame(
+    exactSeek: boolean,
+    strictSeek = true,
+  ): Promise<void> {
     if (!this.project || !this.canvas || this.disposed) return;
     if (!exactSeek) {
       this.renderLiveTickSync(this.project, this.state.currentTimeSec);
@@ -717,6 +751,9 @@ export class VideoEngine implements IVideoEngine {
     // Single-flight coalescing prevents overlapping `seekVideoExact` storms
     // while scrubbing rapidly when paused, while guaranteeing the final target
     // timestamp is always rendered crisply.
+    if (strictSeek) {
+      this.queuedStrictSeek = true;
+    }
     if (this.exactRenderInFlight) {
       this.exactRenderQueued = true;
       return;
@@ -726,10 +763,13 @@ export class VideoEngine implements IVideoEngine {
     try {
       do {
         this.exactRenderQueued = false;
+        const useStrict = this.queuedStrictSeek;
+        this.queuedStrictSeek = false;
         if (!this.project || !this.canvas || this.disposed || this.state.isPlaying) {
           break;
         }
-        await this.renderFrame(
+        this.activePassStrictSeek = useStrict;
+        const renderPromise = this.renderFrame(
           this.project,
           this.state.currentTimeSec,
           this.canvas,
@@ -738,6 +778,8 @@ export class VideoEngine implements IVideoEngine {
             isPlaying: false,
           },
         );
+        this.activePassStrictSeek = false;
+        await renderPromise;
       } while (
         this.exactRenderQueued &&
         !this.state.isPlaying &&
@@ -746,6 +788,7 @@ export class VideoEngine implements IVideoEngine {
         Boolean(this.canvas)
       );
     } finally {
+      this.activePassStrictSeek = false;
       this.exactRenderInFlight = false;
     }
   }

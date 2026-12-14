@@ -235,8 +235,15 @@ export function useEditorBridge() {
   const applyBridgePayload = useCallback((payload: BridgeStatePayload) => {
     hydratedFromServerRef.current = true;
     isStandaloneRef.current = false;
-    setMediaBaseUrl(payload.mediaBaseUrl || "");
-    setMediaToken(payload.mediaToken || "");
+    const nextBase = payload.mediaBaseUrl || "";
+    const nextToken = payload.mediaToken || "";
+    const endpointChanged =
+      nextBase !== mediaBaseUrlRef.current ||
+      nextToken !== mediaTokenRef.current;
+    mediaBaseUrlRef.current = nextBase;
+    mediaTokenRef.current = nextToken;
+    setMediaBaseUrl(nextBase);
+    setMediaToken(nextToken);
     setProjects(payload.projects || []);
     setCapabilities(
       payload.capabilities ?? { ffmpegAvailable: false, platform: "web" },
@@ -269,8 +276,9 @@ export function useEditorBridge() {
           return prev;
         }
         // Avoid pointless object identity churn (e.g. from fallback polling)
-        // when the server returned the exact same project snapshot.
+        // when the server returned the exact same project snapshot and media endpoint.
         if (
+          !endpointChanged &&
           prev &&
           prev.id === normalized.id &&
           prev.revision === normalized.revision &&
@@ -456,19 +464,27 @@ export function useEditorBridge() {
     }
   }, [isConnected, hostCaps.canCallServer, refreshState]);
 
-  // Live SSE sync (projects, edits, exports, model downloads, transcripts).
+  const refreshStateRef = useRef(refreshState);
+  refreshStateRef.current = refreshState;
+  const refreshModelsRef = useRef(refreshModels);
+  refreshModelsRef.current = refreshModels;
+
+  // Live SSE sync (projects, edits, exports, model downloads, transcripts) with
+  // automatic reconnect when EventSource closes after transient disconnects.
   useEffect(() => {
     if (!mediaBaseUrl || !mediaToken || isStandaloneRef.current) return;
 
     let es: EventSource | null = null;
     let pollTimer: number | null = null;
+    let reconnectTimer: number | null = null;
+    let reconnectDelayMs = 1500;
     let disposed = false;
 
     const startFallbackPolling = () => {
       if (pollTimer !== null || disposed) return;
       pollTimer = window.setInterval(() => {
         if (!disposed && pendingOpsCountRef.current === 0) {
-          void refreshState();
+          void refreshStateRef.current();
         }
       }, 5000);
     };
@@ -480,165 +496,208 @@ export function useEditorBridge() {
       }
     };
 
-    try {
-      const url = `${mediaBaseUrl}/events?token=${encodeURIComponent(mediaToken)}`;
-      es = new EventSource(url);
-
-      es.onopen = () => {
-        if (disposed) return;
-        setSyncMode("live");
-        stopFallbackPolling();
-      };
-
-      es.addEventListener("project_updated", (evt) => {
-        if (disposed) return;
-        try {
-          const data = JSON.parse((evt as MessageEvent).data) as {
-            projectId?: string;
-            revision?: number;
-          };
-          const current = activeProjectRef.current;
-          if (
-            data.projectId &&
-            current &&
-            data.projectId === current.id &&
-            typeof data.revision === "number" &&
-            data.revision <= current.revision
-          ) {
-            return;
-          }
-          void refreshState(data.projectId ?? current?.id);
-        } catch {
-          void refreshState();
-        }
-      });
-
-      es.addEventListener("projects_changed", (evt) => {
-        if (disposed) return;
-        try {
-          const data = JSON.parse((evt as MessageEvent).data) as {
-            projectId?: string;
-            deletedProjectId?: string;
-          };
-          if (data?.projectId) {
-            void refreshState(data.projectId);
-          } else if (
-            data?.deletedProjectId &&
-            data.deletedProjectId === activeProjectRef.current?.id
-          ) {
-            void refreshState(null);
-          } else {
-            void refreshState();
-          }
-        } catch {
-          void refreshState();
-        }
-      });
-
-      es.addEventListener("transcript_updated", (evt) => {
-        if (disposed) return;
-        try {
-          const data = JSON.parse((evt as MessageEvent).data) as {
-            projectId?: string;
-          };
-          void refreshState(data.projectId ?? activeProjectRef.current?.id);
-        } catch {
-          void refreshState();
-        }
-      });
-
-      es.addEventListener("model_download_progress", (evt) => {
-        if (disposed) return;
-        try {
-          const data = JSON.parse((evt as MessageEvent).data) as {
-            modelId?: WhisperModelId;
-            id?: WhisperModelId;
-            status?: WhisperModelInfo["status"];
-            progress?: number;
-            downloadedBytes?: number;
-            totalBytes?: number;
-            sizeBytes?: number;
-            localPath?: string;
-            error?: string;
-            model?: WhisperModelInfo;
-          };
-          const incomingId = data.model?.id ?? data.modelId ?? data.id;
-          if (!incomingId) return;
-          setModels((prev) =>
-            prev.map((m) => {
-              if (m.id !== incomingId) return m;
-              if (data.model) return { ...m, ...data.model };
-              return {
-                ...m,
-                ...(data.status ? { status: data.status } : {}),
-                ...(typeof data.progress === "number"
-                  ? { progress: data.progress }
-                  : {}),
-                ...(typeof data.downloadedBytes === "number"
-                  ? { downloadedBytes: data.downloadedBytes }
-                  : {}),
-                ...(typeof data.totalBytes === "number" && data.totalBytes > 0
-                  ? { sizeBytes: data.totalBytes }
-                  : typeof data.sizeBytes === "number" && data.sizeBytes > 0
-                    ? { sizeBytes: data.sizeBytes }
-                    : {}),
-                ...(data.localPath !== undefined
-                  ? { localPath: data.localPath }
-                  : {}),
-                error: data.error,
-              };
-            }),
-          );
-        } catch {
-          // Ignore malformed progress packet.
-        }
-      });
-
-      es.addEventListener("models_updated", () => {
+    const scheduleReconnect = () => {
+      if (disposed || reconnectTimer !== null) return;
+      const delay = reconnectDelayMs;
+      reconnectDelayMs = Math.min(12000, Math.round(reconnectDelayMs * 1.8));
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
         if (!disposed) {
-          void refreshModels();
+          connectSse();
         }
-      });
+      }, delay);
+    };
 
-      es.addEventListener("export_requested", (evt) => {
-        if (disposed) return;
-        try {
-          const data = JSON.parse((evt as MessageEvent).data) as {
-            projectId?: string;
-            exportRequest?: ExportRequest;
-          };
-          const targetProjectId = data.projectId ?? activeProjectRef.current?.id;
-          void refreshState(targetProjectId).then(() => {
+    const connectSse = () => {
+      if (disposed) return;
+      if (es) {
+        es.close();
+        es = null;
+      }
+
+      try {
+        const url = `${mediaBaseUrl}/events?token=${encodeURIComponent(mediaToken)}`;
+        const source = new EventSource(url);
+        es = source;
+
+        source.onopen = () => {
+          if (disposed || es !== source) return;
+          reconnectDelayMs = 1500;
+          setSyncMode("live");
+          stopFallbackPolling();
+        };
+
+        source.addEventListener("project_updated", (evt) => {
+          if (disposed || es !== source) return;
+          try {
+            const data = JSON.parse((evt as MessageEvent).data) as {
+              projectId?: string;
+              revision?: number;
+            };
+            const current = activeProjectRef.current;
             if (
-              !disposed &&
-              data.exportRequest &&
-              !handledExportIdsRef.current.has(data.exportRequest.id)
+              data.projectId &&
+              current &&
+              data.projectId === current.id &&
+              typeof data.revision === "number" &&
+              data.revision <= current.revision
             ) {
-              handledExportIdsRef.current.add(data.exportRequest.id);
-              setIncomingExportRequest(data.exportRequest);
+              return;
             }
-          });
-        } catch {
-          void refreshState();
-        }
-      });
+            void refreshStateRef.current(data.projectId ?? current?.id);
+          } catch {
+            void refreshStateRef.current();
+          }
+        });
 
-      es.onerror = () => {
-        if (disposed) return;
+        source.addEventListener("projects_changed", (evt) => {
+          if (disposed || es !== source) return;
+          try {
+            const data = JSON.parse((evt as MessageEvent).data) as {
+              projectId?: string;
+              deletedProjectId?: string;
+            };
+            if (data?.projectId) {
+              void refreshStateRef.current(data.projectId);
+            } else if (
+              data?.deletedProjectId &&
+              data.deletedProjectId === activeProjectRef.current?.id
+            ) {
+              void refreshStateRef.current(null);
+            } else {
+              void refreshStateRef.current();
+            }
+          } catch {
+            void refreshStateRef.current();
+          }
+        });
+
+        source.addEventListener("transcript_updated", (evt) => {
+          if (disposed || es !== source) return;
+          try {
+            const data = JSON.parse((evt as MessageEvent).data) as {
+              projectId?: string;
+            };
+            void refreshStateRef.current(
+              data.projectId ?? activeProjectRef.current?.id,
+            );
+          } catch {
+            void refreshStateRef.current();
+          }
+        });
+
+        source.addEventListener("model_download_progress", (evt) => {
+          if (disposed || es !== source) return;
+          try {
+            const data = JSON.parse((evt as MessageEvent).data) as {
+              modelId?: WhisperModelId;
+              id?: WhisperModelId;
+              status?: WhisperModelInfo["status"];
+              progress?: number;
+              downloadedBytes?: number;
+              totalBytes?: number;
+              sizeBytes?: number;
+              localPath?: string;
+              error?: string;
+              model?: WhisperModelInfo;
+            };
+            const incomingId = data.model?.id ?? data.modelId ?? data.id;
+            if (!incomingId) return;
+            setModels((prev) =>
+              prev.map((m) => {
+                if (m.id !== incomingId) return m;
+                if (data.model) return { ...m, ...data.model };
+                return {
+                  ...m,
+                  ...(data.status ? { status: data.status } : {}),
+                  ...(typeof data.progress === "number"
+                    ? { progress: data.progress }
+                    : {}),
+                  ...(typeof data.downloadedBytes === "number"
+                    ? { downloadedBytes: data.downloadedBytes }
+                    : {}),
+                  ...(typeof data.totalBytes === "number" && data.totalBytes > 0
+                    ? { sizeBytes: data.totalBytes }
+                    : typeof data.sizeBytes === "number" && data.sizeBytes > 0
+                      ? { sizeBytes: data.sizeBytes }
+                      : {}),
+                  ...(data.localPath !== undefined
+                    ? { localPath: data.localPath }
+                    : {}),
+                  error: data.error,
+                };
+              }),
+            );
+          } catch {
+            // Ignore malformed progress packet.
+          }
+        });
+
+        source.addEventListener("models_updated", () => {
+          if (!disposed && es === source) {
+            void refreshModelsRef.current();
+          }
+        });
+
+        source.addEventListener("export_requested", (evt) => {
+          if (disposed || es !== source) return;
+          try {
+            const data = JSON.parse((evt as MessageEvent).data) as {
+              projectId?: string;
+              exportRequest?: ExportRequest;
+            };
+            const targetProjectId = data.projectId ?? activeProjectRef.current?.id;
+            void refreshStateRef.current(targetProjectId).then(() => {
+              if (
+                !disposed &&
+                data.exportRequest &&
+                !handledExportIdsRef.current.has(data.exportRequest.id)
+              ) {
+                handledExportIdsRef.current.add(data.exportRequest.id);
+                setIncomingExportRequest(data.exportRequest);
+              }
+            });
+          } catch {
+            void refreshStateRef.current();
+          }
+        });
+
+        source.onerror = () => {
+          if (disposed || es !== source) return;
+          setSyncMode("connected");
+          startFallbackPolling();
+          // Browser does not auto-reconnect once EventSource reaches CLOSED.
+          if (source.readyState === EventSource.CLOSED) {
+            source.close();
+            if (es === source) es = null;
+            scheduleReconnect();
+          }
+        };
+
+        if (source.readyState === EventSource.OPEN) {
+          setSyncMode("live");
+          stopFallbackPolling();
+        }
+      } catch {
         setSyncMode("connected");
         startFallbackPolling();
-      };
-    } catch {
-      setSyncMode("connected");
-      startFallbackPolling();
-    }
+        scheduleReconnect();
+      }
+    };
+
+    connectSse();
 
     return () => {
       disposed = true;
       stopFallbackPolling();
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
       es?.close();
+      es = null;
     };
-  }, [mediaBaseUrl, mediaToken, refreshState, refreshModels]);
+  }, [mediaBaseUrl, mediaToken]);
 
   useEffect(() => {
     return () => {

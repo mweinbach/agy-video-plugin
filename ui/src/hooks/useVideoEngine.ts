@@ -315,7 +315,9 @@ export function useVideoEngine({
     ? `${project.id}:${project.assets.map((a) => a.id).join(",")}`
     : "";
 
-  // Preload newly added assets without disturbing active playback.
+  // Preload newly added assets without disturbing active playback or aborting
+  // an in-flight paused seek (VideoEngine.setProject + onMediaReady already
+  // repaint automatically once media frames decode).
   useEffect(() => {
     const engine = engineRef.current;
     const current = projectRef.current;
@@ -325,19 +327,6 @@ export function useVideoEngine({
     void engine.preloadAssets(current).then(() => {
       if (cancelled) return;
       commitStatsIfChanged(engine);
-      const state = engine.getPlaybackState();
-      if (!state.isPlaying && canvasRef.current && projectRef.current?.id === current.id) {
-        void engine.renderFrame(
-          projectRef.current,
-          state.currentTimeSec,
-          canvasRef.current,
-          {
-            showSafeZones: showSafeZonesRef.current,
-            selectedClipId: selectedClipIdRef.current,
-            isPlaying: false,
-          },
-        );
-      }
     });
 
     return () => {
@@ -345,9 +334,12 @@ export function useVideoEngine({
     };
   }, [assetsSignature, commitStatsIfChanged]);
 
-  // Defer thumbnail & waveform enrichment strictly outside active playback so
-  // heavy decodeAudioData / secondary video seeks never stall realtime playback
-  // or trigger setActiveProject churn mid-play.
+  // Defer thumbnail & waveform enrichment strictly outside active playback and
+  // keep loopback HTTP/1.1 connection pool free for the active preview <video>:
+  // - Wait 1200ms after mount/pause so initial paused video frame decodes first.
+  // - Skip automatic full-file waveform decoding on large video files (>25 MiB or >60s)
+  //   so multi-minute 4K/HD footage never saturates loopback I/O or decodeAudioData.
+  // - Yield briefly between assets so user scrubs/play preempt immediately.
   useEffect(() => {
     if (playbackState.isPlaying) return;
     const engine = engineRef.current;
@@ -367,72 +359,96 @@ export function useVideoEngine({
     if (current.assets.length === 0) return;
 
     let cancelled = false;
+    const yieldBriefly = () =>
+      new Promise<void>((resolve) => {
+        window.setTimeout(resolve, 120);
+      });
+
+    const MAX_AUTO_VIDEO_WAVEFORM_BYTES = 25 * 1024 * 1024;
+    const MAX_AUTO_VIDEO_WAVEFORM_SEC = 60;
 
     const timer = window.setTimeout(() => {
       void (async () => {
+        // Pass 1: lightweight thumbnails first (fast single-frame grabs).
         for (const asset of current.assets) {
           if (cancelled || engine.getPlaybackState().isPlaying) break;
           const thumbKey = `${current.id}:${asset.id}:thumb`;
-          const waveKey = `${current.id}:${asset.id}:wave`;
-
           const needsThumb =
             !enrichedAssetsRef.current.has(thumbKey) &&
             !asset.thumbnailDataUrl &&
             (asset.kind === "video" || asset.kind === "image") &&
             typeof engine.generateThumbnail === "function";
+          if (!needsThumb) continue;
+
+          enrichedAssetsRef.current.add(thumbKey);
+          try {
+            const thumb = await engine.generateThumbnail!(
+              asset,
+              Math.min(0.4, asset.durationSec * 0.25),
+            );
+            if (thumb) {
+              const patch = { thumbnailDataUrl: thumb };
+              if (cancelled || engine.getPlaybackState().isPlaying) {
+                const existing = pendingEnrichmentsRef.current.get(asset.id);
+                pendingEnrichmentsRef.current.set(asset.id, {
+                  projectId: current.id,
+                  patch: { ...(existing?.patch ?? {}), ...patch },
+                });
+              } else {
+                onAssetMetadataEnriched(asset.id, patch);
+              }
+            }
+          } catch {
+            // Marked in enrichedAssetsRef so failed thumbnails never retry in a loop.
+          }
+
+          if (!cancelled && !engine.getPlaybackState().isPlaying) {
+            await yieldBriefly();
+          }
+        }
+
+        // Pass 2: audio waveforms (always for audio files; only for small/short videos).
+        for (const asset of current.assets) {
+          if (cancelled || engine.getPlaybackState().isPlaying) break;
+          const waveKey = `${current.id}:${asset.id}:wave`;
+          const isLargeVideo =
+            asset.kind === "video" &&
+            ((asset.sizeBytes ?? 0) > MAX_AUTO_VIDEO_WAVEFORM_BYTES ||
+              asset.durationSec > MAX_AUTO_VIDEO_WAVEFORM_SEC);
           const needsWave =
+            !isLargeVideo &&
             !enrichedAssetsRef.current.has(waveKey) &&
             (!asset.waveform || asset.waveform.length === 0) &&
             (asset.kind === "audio" ||
               (asset.kind === "video" && asset.hasAudio !== false)) &&
             typeof engine.extractWaveform === "function";
+          if (!needsWave) continue;
 
-          if (!needsThumb && !needsWave) continue;
-
-          const patch: Partial<
-            Pick<MediaAsset, "thumbnailDataUrl" | "waveform">
-          > = {};
-
-          if (needsThumb && engine.generateThumbnail) {
-            if (cancelled || engine.getPlaybackState().isPlaying) break;
-            enrichedAssetsRef.current.add(thumbKey);
-            try {
-              const thumb = await engine.generateThumbnail(
-                asset,
-                Math.min(0.4, asset.durationSec * 0.25),
-              );
-              if (thumb) patch.thumbnailDataUrl = thumb;
-            } catch {
-              // Marked in enrichedAssetsRef so failed thumbnails never retry in a loop.
-            }
-          }
-
-          if (needsWave && engine.extractWaveform) {
-            if (!cancelled && !engine.getPlaybackState().isPlaying) {
-              enrichedAssetsRef.current.add(waveKey);
-              try {
-                const wave = await engine.extractWaveform(asset, 64);
-                if (wave && wave.length > 0) patch.waveform = wave;
-              } catch {
-                // Marked in enrichedAssetsRef so failed waveforms never retry in a loop.
+          enrichedAssetsRef.current.add(waveKey);
+          try {
+            const wave = await engine.extractWaveform!(asset, 64);
+            if (wave && wave.length > 0) {
+              const patch = { waveform: wave };
+              if (cancelled || engine.getPlaybackState().isPlaying) {
+                const existing = pendingEnrichmentsRef.current.get(asset.id);
+                pendingEnrichmentsRef.current.set(asset.id, {
+                  projectId: current.id,
+                  patch: { ...(existing?.patch ?? {}), ...patch },
+                });
+              } else {
+                onAssetMetadataEnriched(asset.id, patch);
               }
             }
+          } catch {
+            // Marked in enrichedAssetsRef so failed waveforms never retry in a loop.
           }
 
-          if (patch.thumbnailDataUrl || patch.waveform) {
-            if (cancelled || engine.getPlaybackState().isPlaying) {
-              const existing = pendingEnrichmentsRef.current.get(asset.id);
-              pendingEnrichmentsRef.current.set(asset.id, {
-                projectId: current.id,
-                patch: { ...(existing?.patch ?? {}), ...patch },
-              });
-            } else {
-              onAssetMetadataEnriched(asset.id, patch);
-            }
+          if (!cancelled && !engine.getPlaybackState().isPlaying) {
+            await yieldBriefly();
           }
         }
       })();
-    }, 320);
+    }, 1200);
 
     return () => {
       cancelled = true;

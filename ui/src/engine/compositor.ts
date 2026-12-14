@@ -27,6 +27,9 @@ interface CachedVideoEntry {
   url: string;
   element: HTMLVideoElement;
   ready: Promise<boolean>;
+  cancelReadyTimer: () => void;
+  readyWatchers: Set<() => void>;
+  detachReadyWatchers: (() => void) | null;
   wasActive: boolean;
   activeClipId: string | null;
   lastResyncWallMs: number;
@@ -40,6 +43,8 @@ interface CachedImageEntry {
   url: string;
   element: HTMLImageElement;
   ready: Promise<boolean>;
+  readyWatchers: Set<() => void>;
+  detachReadyWatchers: (() => void) | null;
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -64,7 +69,7 @@ function easeOutBack(t: number): number {
   return 1 + c3 * Math.pow(c - 1, 3) + c1 * Math.pow(c - 1, 2);
 }
 
-export const DEFAULT_MAX_POOLED_VIDEOS = 16;
+export const DEFAULT_MAX_POOLED_VIDEOS = 6;
 export const DEFAULT_MAX_POOLED_IMAGES = 64;
 
 /**
@@ -162,22 +167,35 @@ export class MediaPool {
       }
     });
 
-    const entry: CachedImageEntry = { url, element: img, ready };
+    const entry: CachedImageEntry = {
+      url,
+      element: img,
+      ready,
+      readyWatchers: new Set(),
+      detachReadyWatchers: null,
+    };
     this.images.set(asset.id, entry);
     return entry;
   }
 
-  getVideo(asset: MediaAsset, url: string): CachedVideoEntry {
+  getVideo(
+    asset: MediaAsset,
+    url: string,
+    preloadMode: "auto" | "metadata" = "auto",
+  ): CachedVideoEntry {
     const existing = this.videos.get(asset.id);
     if (existing && existing.url === url) {
       // Touch for LRU ordering (most-recently-used at tail).
       this.videos.delete(asset.id);
       this.videos.set(asset.id, existing);
+      if (preloadMode === "auto" && existing.element.preload !== "auto") {
+        existing.element.preload = "auto";
+      }
       return existing;
     }
 
     if (existing) {
-      this.releaseVideoElement(existing.element);
+      this.releaseVideoEntry(existing);
       this.videos.delete(asset.id);
     } else {
       this.evictVideoIfNeeded();
@@ -187,28 +205,35 @@ export class MediaPool {
     video.crossOrigin = "anonymous";
     video.muted = true;
     video.playsInline = true;
-    video.preload = "auto";
+    video.preload = preloadMode;
     video.disableRemotePlayback = true;
 
+    let cancelReadyTimer = () => {};
     const ready = new Promise<boolean>((resolve) => {
       let settled = false;
       const done = (ok: boolean) => {
         if (settled) return;
         settled = true;
+        clearTimeout(timer);
+        video.removeEventListener("loadeddata", onLoaded);
+        video.removeEventListener("canplay", onLoaded);
+        video.removeEventListener("loadedmetadata", onMetadata);
+        video.removeEventListener("error", onError);
         resolve(ok);
       };
       const timer = setTimeout(() => done(video.readyState >= 2), 8000);
-      const onLoaded = () => {
-        clearTimeout(timer);
-        done(true);
+      cancelReadyTimer = () => done(false);
+      const onLoaded = () => done(true);
+      const onMetadata = () => {
+        if (video.preload === "metadata") {
+          done(true);
+        }
       };
-      const onError = () => {
-        clearTimeout(timer);
-        done(false);
-      };
-      video.addEventListener("loadeddata", onLoaded, { once: true });
-      video.addEventListener("canplay", onLoaded, { once: true });
-      video.addEventListener("error", onError, { once: true });
+      const onError = () => done(false);
+      video.addEventListener("loadeddata", onLoaded);
+      video.addEventListener("canplay", onLoaded);
+      video.addEventListener("loadedmetadata", onMetadata);
+      video.addEventListener("error", onError);
       video.src = url;
       video.load();
     });
@@ -217,6 +242,9 @@ export class MediaPool {
       url,
       element: video,
       ready,
+      cancelReadyTimer,
+      readyWatchers: new Set(),
+      detachReadyWatchers: null,
       wasActive: false,
       activeClipId: null,
       lastResyncWallMs: -10000,
@@ -229,12 +257,82 @@ export class MediaPool {
     return entry;
   }
 
+  /**
+   * Registers a deduplicated one-shot callback invoked as soon as `entry.element`
+   * finishes decoding a paintable frame (`readyState >= 2 && videoWidth > 0 && !seeking`).
+   * Prevents a paused canvas from EVER getting stuck black after a slow HTTP 206 seek.
+   */
+  notifyWhenVideoReady(entry: CachedVideoEntry, callback: () => void): void {
+    const video = entry.element;
+    if (video.readyState >= 2 && video.videoWidth > 0 && !video.seeking) {
+      return;
+    }
+    entry.readyWatchers.add(callback);
+    if (entry.detachReadyWatchers) return;
+
+    const onReady = () => {
+      if (video.readyState < 2 || video.videoWidth === 0 || video.seeking) return;
+      cleanup();
+      const pending = Array.from(entry.readyWatchers);
+      entry.readyWatchers.clear();
+      for (const cb of pending) {
+        try {
+          cb();
+        } catch {
+          // Ignore callback errors.
+        }
+      }
+    };
+    const cleanup = () => {
+      video.removeEventListener("loadeddata", onReady);
+      video.removeEventListener("canplay", onReady);
+      video.removeEventListener("canplaythrough", onReady);
+      video.removeEventListener("seeked", onReady);
+      entry.detachReadyWatchers = null;
+    };
+    entry.detachReadyWatchers = cleanup;
+    video.addEventListener("loadeddata", onReady);
+    video.addEventListener("canplay", onReady);
+    video.addEventListener("canplaythrough", onReady);
+    video.addEventListener("seeked", onReady);
+  }
+
+  notifyWhenImageReady(entry: CachedImageEntry, callback: () => void): void {
+    const img = entry.element;
+    if (img.complete && img.naturalWidth > 0) return;
+    entry.readyWatchers.add(callback);
+    if (entry.detachReadyWatchers) return;
+
+    const onLoad = () => {
+      cleanup();
+      const pending = Array.from(entry.readyWatchers);
+      entry.readyWatchers.clear();
+      for (const cb of pending) {
+        try {
+          cb();
+        } catch {
+          // Ignore callback errors.
+        }
+      }
+    };
+    const cleanup = () => {
+      img.removeEventListener("load", onLoad);
+      img.removeEventListener("error", cleanup);
+      entry.detachReadyWatchers = null;
+    };
+    entry.detachReadyWatchers = cleanup;
+    img.addEventListener("load", onLoad);
+    img.addEventListener("error", cleanup);
+  }
+
   async preloadProject(
     project: VideoProject,
     resolveUrl: MediaUrlResolver,
   ): Promise<void> {
-    // Prioritize assets referenced earliest on the timeline up to LRU pool caps
-    // so large projects never thrash Chromium's hardware video decoder pool.
+    // Prioritize assets referenced earliest on the timeline, but cap upfront
+    // video preloading to at most 2 assets (1st auto, 2nd metadata) so large
+    // 16-asset projects never exhaust Chromium's 6-connection HTTP/1.1 per-origin
+    // limit (which would starve paused HTTP 206 seeks and SSE `/events`!).
     const earliestUse = new Map<string, number>();
     for (const clip of project.clips) {
       if (!clip.assetId) continue;
@@ -251,15 +349,17 @@ export class MediaPool {
     });
 
     const tasks: Promise<unknown>[] = [];
-    let videoBudget = this.maxVideos;
-    let imageBudget = this.maxImages;
+    let preloadedVideos = 0;
+    const maxUpfrontVideos = Math.min(2, this.maxVideos);
+    let imageBudget = Math.min(8, this.maxImages);
 
     for (const asset of orderedAssets) {
       const url = resolveUrl(asset);
       if (!url) continue;
-      if (asset.kind === "video" && videoBudget > 0) {
-        videoBudget -= 1;
-        tasks.push(this.getVideo(asset, url).ready);
+      if (asset.kind === "video" && preloadedVideos < maxUpfrontVideos) {
+        const mode: "auto" | "metadata" = preloadedVideos === 0 ? "auto" : "metadata";
+        preloadedVideos += 1;
+        tasks.push(this.getVideo(asset, url, mode).ready);
       } else if (asset.kind === "image" && imageBudget > 0) {
         imageBudget -= 1;
         tasks.push(this.getImage(asset, url).ready);
@@ -274,6 +374,8 @@ export class MediaPool {
       if (oldestKey === undefined) break;
       const oldest = this.images.get(oldestKey);
       if (oldest) {
+        oldest.detachReadyWatchers?.();
+        oldest.readyWatchers.clear();
         oldest.element.src = "";
       }
       this.images.delete(oldestKey);
@@ -296,7 +398,7 @@ export class MediaPool {
       if (victimKey === undefined) break;
       const victim = this.videos.get(victimKey);
       if (victim) {
-        this.releaseVideoElement(victim.element);
+        this.releaseVideoEntry(victim);
       }
       this.videos.delete(victimKey);
     }
@@ -330,6 +432,10 @@ export class MediaPool {
           entry.element.pause();
         }
         entry.element.muted = true;
+        // Stop idle pooled videos from greedily holding HTTP/1.1 read-ahead sockets open.
+        if (entry.element.preload === "auto") {
+          entry.element.preload = "metadata";
+        }
         entry.wasActive = false;
         entry.activeClipId = null;
       }
@@ -337,9 +443,10 @@ export class MediaPool {
   }
 
   /**
-   * Pre-warms & pre-seeks upcoming `<video>` clips starting within `lookaheadSec`
-   * ahead of the playhead (skipping any asset currently active!) so cuts between
-   * back-to-back video clips render instantaneously with zero black frames.
+   * Pre-warms & pre-seeks the earliest upcoming `<video>` clip starting within
+   * `lookaheadSec` ahead of the playhead (strictly skipping any asset currently
+   * active so split cuts sharing an `assetId` are never disturbed, and capping
+   * to at most 1 upcoming asset at a time to preserve HTTP/1.1 connections).
    */
   prewarmUpcomingVideos(
     project: VideoProject,
@@ -356,51 +463,67 @@ export class MediaPool {
     for (const a of project.assets) assetById.set(a.id, a);
 
     const windowEnd = timeSec + lookaheadSec;
+    let nextClip: Clip | null = null;
     for (const clip of project.clips) {
       if (clip.kind !== "video" || !clip.assetId) continue;
       if (hiddenTracks.has(clip.trackId)) continue;
       if (activeAssetIds.has(clip.assetId)) continue;
       if (clip.startSec <= timeSec || clip.startSec > windowEnd) continue;
+      if (!nextClip || clip.startSec < nextClip.startSec) {
+        nextClip = clip;
+      }
+    }
 
-      const asset = assetById.get(clip.assetId);
-      const url = asset ? resolveUrl(asset) : null;
-      if (!asset || !url) continue;
+    if (!nextClip || !nextClip.assetId) return;
+    const asset = assetById.get(nextClip.assetId);
+    const url = asset ? resolveUrl(asset) : null;
+    if (!asset || !url) return;
 
-      const entry = this.getVideo(asset, url);
-      const video = entry.element;
-      if (!video.paused) video.pause();
-      video.muted = true;
+    const entry = this.getVideo(asset, url, "auto");
+    const video = entry.element;
+    if (!video.paused) video.pause();
+    video.muted = true;
 
-      const target = Math.max(0, clip.sourceStartSec);
-      const needsPrewarm =
-        entry.lastPrewarmTargetSec === null ||
-        Math.abs(entry.lastPrewarmTargetSec - target) > 0.05;
-      if (
-        needsPrewarm &&
-        video.readyState >= 1 &&
-        !video.seeking &&
-        Math.abs(video.currentTime - target) > 0.15
-      ) {
-        entry.lastPrewarmTargetSec = target;
-        try {
-          const dur =
-            Number.isFinite(video.duration) && video.duration > 0
-              ? video.duration
-              : target + 1;
-          video.currentTime = clamp(target, 0, Math.max(0, dur - 0.01));
-        } catch {
-          // Ignore seek before metadata ready.
-        }
+    const target = Math.max(0, nextClip.sourceStartSec);
+    const needsPrewarm =
+      entry.lastPrewarmTargetSec === null ||
+      Math.abs(entry.lastPrewarmTargetSec - target) > 0.05;
+    if (
+      needsPrewarm &&
+      video.readyState >= 1 &&
+      !video.seeking &&
+      Math.abs(video.currentTime - target) > 0.15
+    ) {
+      entry.lastPrewarmTargetSec = target;
+      try {
+        const dur =
+          Number.isFinite(video.duration) && video.duration > 0
+            ? video.duration
+            : target + 1;
+        video.currentTime = clamp(target, 0, Math.max(0, dur - 0.01));
+      } catch {
+        // Ignore seek before metadata ready.
       }
     }
   }
 
   dispose(): void {
     for (const entry of this.videos.values()) {
-      this.releaseVideoElement(entry.element);
+      this.releaseVideoEntry(entry);
+    }
+    for (const entry of this.images.values()) {
+      entry.detachReadyWatchers?.();
+      entry.readyWatchers.clear();
     }
     this.videos.clear();
     this.images.clear();
+  }
+
+  private releaseVideoEntry(entry: CachedVideoEntry): void {
+    entry.cancelReadyTimer();
+    entry.detachReadyWatchers?.();
+    entry.readyWatchers.clear();
+    this.releaseVideoElement(entry.element);
   }
 
   private releaseVideoElement(video: HTMLVideoElement): void {
@@ -417,41 +540,112 @@ export class MediaPool {
 async function seekVideoExact(
   video: HTMLVideoElement,
   targetSec: number,
-  timeoutMs = 1500,
+  timeoutMs = 4000,
+  toleranceSec = 0.015,
+  shouldAbort?: () => boolean,
 ): Promise<void> {
-  const duration = Number.isFinite(video.duration) && video.duration > 0
-    ? video.duration
-    : targetSec + 1;
-  const clamped = clamp(targetSec, 0, Math.max(0, duration - 0.002));
+  if (shouldAbort?.()) return;
+
+  if (video.preload !== "auto") {
+    video.preload = "auto";
+  }
 
   if (!video.paused) {
     video.pause();
   }
 
-  if (Math.abs(video.currentTime - clamped) <= 0.015 && video.readyState >= 2) {
+  const deadlineMs = Date.now() + Math.max(150, timeoutMs);
+
+  // Wait for metadata (`readyState >= 1`) before touching `currentTime` so the
+  // seek is never silently dropped on a freshly created `<video>` element.
+  if (video.readyState < 1) {
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const cleanup = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        video.removeEventListener("loadedmetadata", onReady);
+        video.removeEventListener("loadeddata", onReady);
+        video.removeEventListener("canplay", onReady);
+        video.removeEventListener("error", cleanup);
+        resolve();
+      };
+      const onReady = () => {
+        if (video.readyState >= 1 || shouldAbort?.()) cleanup();
+      };
+      const timer = setTimeout(cleanup, Math.max(100, deadlineMs - Date.now()));
+      video.addEventListener("loadedmetadata", onReady);
+      video.addEventListener("loadeddata", onReady);
+      video.addEventListener("canplay", onReady);
+      video.addEventListener("error", cleanup);
+    });
+    if (shouldAbort?.() || video.readyState < 1) return;
+  }
+
+  const duration =
+    Number.isFinite(video.duration) && video.duration > 0
+      ? video.duration
+      : targetSec + 1;
+  const clamped = clamp(targetSec, 0, Math.max(0, duration - 0.002));
+
+  const isFrameReady = () =>
+    !video.seeking && video.readyState >= 2 && video.videoWidth > 0;
+
+  // Already decoded at the right frame within tolerance: preserve GPU frame with zero seek!
+  if (isFrameReady() && Math.abs(video.currentTime - clamped) <= toleranceSec) {
     return;
   }
+
+  const needsSeek = Math.abs(video.currentTime - clamped) > toleranceSec;
+  const remainingMs = Math.max(150, deadlineMs - Date.now());
 
   await new Promise<void>((resolve) => {
     let settled = false;
     const finish = () => {
       if (settled) return;
       settled = true;
-      video.removeEventListener("seeked", finish);
+      clearTimeout(timer);
+      video.removeEventListener("seeked", onProgress);
+      video.removeEventListener("loadeddata", onProgress);
+      video.removeEventListener("canplay", onProgress);
+      video.removeEventListener("canplaythrough", onProgress);
       video.removeEventListener("error", finish);
       resolve();
     };
-    const timer = setTimeout(finish, timeoutMs);
-    const wrapped = () => {
-      clearTimeout(timer);
-      finish();
+    const onProgress = () => {
+      if (shouldAbort?.() || isFrameReady()) {
+        finish();
+      }
     };
-    video.addEventListener("seeked", wrapped, { once: true });
-    video.addEventListener("error", wrapped, { once: true });
-    try {
-      video.currentTime = clamped;
-    } catch {
-      clearTimeout(timer);
+    const timer = setTimeout(finish, remainingMs);
+    video.addEventListener("seeked", onProgress);
+    video.addEventListener("loadeddata", onProgress);
+    video.addEventListener("canplay", onProgress);
+    video.addEventListener("canplaythrough", onProgress);
+    video.addEventListener("error", finish);
+
+    if (needsSeek) {
+      try {
+        video.currentTime = clamped;
+      } catch {
+        finish();
+      }
+    } else if (
+      video.readyState < 2 &&
+      !video.seeking &&
+      clamped <= 0.002 &&
+      video.currentTime <= 0.002 &&
+      duration > 0.05
+    ) {
+      // Nudge freshly loaded videos stuck at `readyState = 1` / `t = 0` so Chromium
+      // decodes the very first frame immediately even before Play is ever pressed.
+      try {
+        video.currentTime = 0.001;
+      } catch {
+        // Wait for loadeddata/canplay naturally.
+      }
+    } else if (isFrameReady()) {
       finish();
     }
   });
@@ -465,6 +659,10 @@ function syncVideoPlayback(
   audioVolume?: number,
 ): void {
   const video = entry.element;
+  if (video.preload !== "auto") {
+    video.preload = "auto";
+  }
+
   const duration =
     Number.isFinite(video.duration) && video.duration > 0
       ? video.duration
@@ -532,10 +730,18 @@ function syncVideoPlayback(
           video.muted = true;
         }
       },
-      () => {
+      (err: unknown) => {
         entry.playPending = false;
         if (entry.playEpoch !== epoch) return;
-        // Browser autoplay policy blocked unmuted play — fall back to muted cleanly.
+        const errName =
+          err && typeof err === "object" && "name" in err
+            ? String((err as { name?: unknown }).name)
+            : "";
+        // ONLY fall back to muted on an explicit autoplay policy block (`NotAllowedError`).
+        // Routine seek/pause interruptions throw `AbortError` and must NEVER mute video audio!
+        if (errName !== "NotAllowedError") {
+          return;
+        }
         entry.autoplayMutedFallback = true;
         video.muted = true;
         entry.playPending = true;
@@ -1048,9 +1254,129 @@ function drawTextOverlay(
   ctx.miterLimit = 2;
 
   const lines = wrapTextLines(ctx, displayText, maxWidth);
-  const lineWidths = lines.map((line) => ctx.measureText(line).width);
+
+  const highlightKey = overlay.highlightWord
+    ? normalizeTokenForMatch(overlay.highlightWord)
+    : "";
+
+  const highlightColorByPreset: Record<TextOverlay["preset"], string> = {
+    "bold-pop": "#FFE838",
+    minimal: "#38BDF8",
+    pill: "#FDE047",
+    neon: "#F472B6",
+    editorial: "#FBBF24",
+    subtitle: "#FDE047",
+  };
+  const accentColor = highlightColorByPreset[overlay.preset];
+
+  const wordTimings =
+    overlay.karaokeMode && overlay.wordTimings && overlay.wordTimings.length > 0
+      ? overlay.wordTimings
+      : null;
+
+  // Determine active karaoke word index at `localTimeSec` without flickering during short inter-word gaps.
+  let activeKaraokeIdx = -1;
+  if (wordTimings) {
+    for (let i = 0; i < wordTimings.length; i += 1) {
+      const wt = wordTimings[i];
+      if (localTimeSec >= wt.startSec - 0.02 && localTimeSec <= wt.endSec + 0.04) {
+        activeKaraokeIdx = i;
+        break;
+      }
+      if (localTimeSec > wt.endSec) {
+        activeKaraokeIdx = i;
+      }
+    }
+  }
+
+  // Reserve guaranteed inter-word clearance accounting for heavy font weights,
+  // stroke outlines, active karaoke pop-scale expansion, and highlight pills so
+  // adjacent words NEVER collide (e.g. `"the"` + scaled `"HomeView"`).
+  const rawSpaceWidth = ctx.measureText(" ").width;
+  const strokeClearance =
+    overlay.strokeColor && overlay.strokeWidth && overlay.strokeWidth > 0
+      ? Math.min(6 * scaleRef, overlay.strokeWidth * scaleRef * 0.35)
+      : 0;
+  const effectiveSpaceWidth =
+    Math.max(rawSpaceWidth, fontSize * 0.28) + strokeClearance;
+
+  interface WordLayout {
+    word: string;
+    baseW: number;
+    slotW: number;
+    popScale: number;
+    isKaraokeActive: boolean;
+    isKaraokeUpcoming: boolean;
+    isStaticHighlight: boolean;
+    isHighlight: boolean;
+    hasHighlightChip: boolean;
+  }
+
+  let globalWordIdx = 0;
+  const lineLayouts: Array<{ words: WordLayout[]; width: number }> = lines.map(
+    (line) => {
+      const rawWords = line.split(/\s+/).filter((w) => w.length > 0);
+      const laidOutWords: WordLayout[] = [];
+      let totalW = 0;
+
+      for (let i = 0; i < rawWords.length; i += 1) {
+        const word = rawWords[i];
+        const thisWordIdx = globalWordIdx;
+        globalWordIdx += 1;
+
+        const baseW = ctx.measureText(word).width;
+        const isKaraokeActive =
+          wordTimings !== null && thisWordIdx === activeKaraokeIdx;
+        const isKaraokeUpcoming =
+          wordTimings !== null &&
+          activeKaraokeIdx >= 0 &&
+          thisWordIdx > activeKaraokeIdx;
+        const isStaticHighlight =
+          wordTimings === null &&
+          Boolean(highlightKey) &&
+          normalizeTokenForMatch(word) === highlightKey;
+        const isHighlight = isKaraokeActive || isStaticHighlight;
+
+        let popScale = 1;
+        if (isKaraokeActive && wordTimings) {
+          const wt = wordTimings[thisWordIdx];
+          const popT = wt
+            ? clamp((localTimeSec - wt.startSec) / 0.14, 0, 1)
+            : 1;
+          popScale = 1 + 0.08 * easeOutBack(popT);
+        }
+
+        const hasHighlightChip =
+          (isKaraokeActive &&
+            (overlay.preset === "pill" ||
+              overlay.preset === "subtitle" ||
+              overlay.preset === "editorial")) ||
+          (isStaticHighlight && overlay.preset === "pill");
+
+        const slotW =
+          baseW * popScale + (hasHighlightChip ? 16 * scaleRef : 0);
+
+        laidOutWords.push({
+          word,
+          baseW,
+          slotW,
+          popScale,
+          isKaraokeActive,
+          isKaraokeUpcoming,
+          isStaticHighlight,
+          isHighlight,
+          hasHighlightChip,
+        });
+        totalW += slotW + (i < rawWords.length - 1 ? effectiveSpaceWidth : 0);
+      }
+
+      return { words: laidOutWords, width: totalW };
+    },
+  );
+
+  const lineWidths = lineLayouts.map((l) => l.width);
   const blockW = Math.min(
-    maxWidth,
+    maxWidth * 1.12,
     Math.max(...lineWidths, fontSize * 1.5),
   );
   const blockH = lines.length * lineHeight;
@@ -1097,8 +1423,8 @@ function drawTextOverlay(
       ctx.fill();
     } else {
       // Subtitle / generic per-line backdrop bars.
-      lines.forEach((_, idx) => {
-        const lw = lineWidths[idx];
+      lineLayouts.forEach((layout, idx) => {
+        const lw = layout.width;
         const yCenter = -blockH / 2 + idx * lineHeight + lineHeight / 2;
         const xStart =
           overlay.align === "left"
@@ -1120,46 +1446,9 @@ function drawTextOverlay(
     ctx.restore();
   }
 
-  const highlightKey = overlay.highlightWord
-    ? normalizeTokenForMatch(overlay.highlightWord)
-    : "";
-
-  const highlightColorByPreset: Record<TextOverlay["preset"], string> = {
-    "bold-pop": "#FFE838",
-    minimal: "#38BDF8",
-    pill: "#FDE047",
-    neon: "#F472B6",
-    editorial: "#FBBF24",
-    subtitle: "#FDE047",
-  };
-  const accentColor = highlightColorByPreset[overlay.preset];
-
-  const wordTimings =
-    overlay.karaokeMode && overlay.wordTimings && overlay.wordTimings.length > 0
-      ? overlay.wordTimings
-      : null;
-
-  // Determine active karaoke word index at `localTimeSec` without flickering during short inter-word gaps.
-  let activeKaraokeIdx = -1;
-  if (wordTimings) {
-    for (let i = 0; i < wordTimings.length; i += 1) {
-      const wt = wordTimings[i];
-      if (localTimeSec >= wt.startSec - 0.02 && localTimeSec <= wt.endSec + 0.04) {
-        activeKaraokeIdx = i;
-        break;
-      }
-      if (localTimeSec > wt.endSec) {
-        activeKaraokeIdx = i;
-      }
-    }
-  }
-
-  const spaceWidth = ctx.measureText(" ").width;
-  let globalWordIdx = 0;
-
-  lines.forEach((line, lineIdx) => {
+  lineLayouts.forEach((lineLayout, lineIdx) => {
     const yCenter = -blockH / 2 + lineIdx * lineHeight + lineHeight / 2;
-    const lw = lineWidths[lineIdx];
+    const lw = lineLayout.width;
     let cursorX =
       overlay.align === "left"
         ? -blockW / 2
@@ -1167,22 +1456,18 @@ function drawTextOverlay(
           ? blockW / 2 - lw
           : -lw / 2;
 
-    const words = line.split(" ").filter((w) => w.length > 0);
-    words.forEach((word, wordIdx) => {
-      const thisWordIdx = globalWordIdx;
-      globalWordIdx += 1;
-
-      const wordW = ctx.measureText(word).width;
-      const isKaraokeActive = wordTimings !== null && thisWordIdx === activeKaraokeIdx;
-      const isKaraokeUpcoming =
-        wordTimings !== null &&
-        activeKaraokeIdx >= 0 &&
-        thisWordIdx > activeKaraokeIdx;
-      const isStaticHighlight =
-        wordTimings === null &&
-        Boolean(highlightKey) &&
-        normalizeTokenForMatch(word) === highlightKey;
-      const isHighlight = isKaraokeActive || isStaticHighlight;
+    lineLayout.words.forEach((wl, wordIdx) => {
+      const {
+        word,
+        baseW,
+        slotW,
+        popScale,
+        isKaraokeActive,
+        isKaraokeUpcoming,
+        isStaticHighlight,
+        isHighlight,
+        hasHighlightChip,
+      } = wl;
 
       ctx.save();
       ctx.textAlign = "left";
@@ -1191,28 +1476,22 @@ function drawTextOverlay(
         ctx.globalAlpha *= 0.76;
       }
 
-      // Pop-scale the currently spoken karaoke word around its center.
-      let drawX = cursorX;
-      let drawY = yCenter;
-      if (isKaraokeActive && wordTimings) {
-        const wt = wordTimings[thisWordIdx];
-        const popT = wt
-          ? clamp((localTimeSec - wt.startSec) / 0.14, 0, 1)
-          : 1;
-        const popScale = 1 + 0.1 * easeOutBack(popT);
-        ctx.translate(cursorX + wordW * 0.5, yCenter);
+      // Center each word inside its own reserved layout slot so pop-scaling
+      // and highlight chips never encroach on neighboring words.
+      const slotCenterX = cursorX + slotW * 0.5;
+      let drawX: number;
+      let drawY: number;
+      if (Math.abs(popScale - 1) > 0.001) {
+        ctx.translate(slotCenterX, yCenter);
         ctx.scale(popScale, popScale);
-        drawX = -wordW * 0.5;
+        drawX = -baseW * 0.5;
         drawY = 0;
+      } else {
+        drawX = slotCenterX - baseW * 0.5;
+        drawY = yCenter;
       }
 
-      if (
-        (isKaraokeActive &&
-          (overlay.preset === "pill" ||
-            overlay.preset === "subtitle" ||
-            overlay.preset === "editorial")) ||
-        (isStaticHighlight && overlay.preset === "pill")
-      ) {
+      if (hasHighlightChip) {
         ctx.fillStyle = isKaraokeActive
           ? overlay.preset === "pill"
             ? "#22D3EE"
@@ -1222,7 +1501,7 @@ function drawTextOverlay(
           ctx,
           drawX - 8 * scaleRef,
           drawY - fontSize * 0.56,
-          wordW + 16 * scaleRef,
+          baseW + 16 * scaleRef,
           fontSize * 1.12,
           10 * scaleRef,
         );
@@ -1270,7 +1549,8 @@ function drawTextOverlay(
       ctx.fillText(word, drawX, drawY);
       ctx.restore();
 
-      cursorX += wordW + (wordIdx < words.length - 1 ? spaceWidth : 0);
+      cursorX +=
+        slotW + (wordIdx < lineLayout.words.length - 1 ? effectiveSpaceWidth : 0);
     });
   });
 
@@ -1573,8 +1853,14 @@ export interface RenderFrameExtraOptions {
   preserveOnTransientBuffer?: boolean;
   /** Optional cancellation probe checked before/after async seeks so a stale paused render never interrupts live playback or overwrites a newer frame. */
   shouldAbort?: () => boolean;
-  /** Optional exact-seek timeout in ms (defaults to 1500ms for export; preview passes shorter timeout). */
+  /** Optional exact-seek timeout in ms (defaults to 4000ms for large video seeks). */
   seekTimeoutMs?: number;
+  /** Allowed drift in seconds before forcing a paused keyframe seek (default `0.015` for exact scrub/export; pass `0.18` on pause/UI repaints to keep already-decoded GPU frames instant!). */
+  seekToleranceSec?: number;
+  /** Invoked automatically when a still-loading/seeking active video or image finishes decoding so a paused canvas never stays stuck black. */
+  onMediaReady?: () => void;
+  /** Reports whether this frame painted with all active video layers ready (used to gate `preserveOnTransientBuffer`). */
+  onFrameStatus?: (mediaReady: boolean) => void;
 }
 
 function paintVisualLayers(
@@ -1812,7 +2098,7 @@ export function renderFrameSync(
       if (asset && url) {
         hasActiveVideo = true;
         activeVideoAssets.add(asset.id);
-        const entry = mediaPool.getVideo(asset, url);
+        const entry = mediaPool.getVideo(asset, url, "auto");
         const vol = extra?.getVideoAudioVolume
           ? extra.getVideoAudioVolume(clip, track)
           : extra?.getFallbackVideoVolume
@@ -1821,6 +2107,8 @@ export function renderFrameSync(
         syncVideoPlayback(entry, clip.id, sourceTimeSec, clip.speed * globalRate, vol);
         if (entry.element.readyState >= 2 && entry.element.videoWidth > 0) {
           hasReadyVideo = true;
+        } else if (extra?.onMediaReady) {
+          mediaPool.notifyWhenVideoReady(entry, extra.onMediaReady);
         }
       }
     } else if (clip.kind === "image") {
@@ -1923,7 +2211,12 @@ export async function renderFrameToCanvas(
 
   // Wait for exact frame seeks BEFORE resizing/clearing the canvas so the stage
   // never flashes blank while a video seeks to the requested timestamp.
-  const seekTimeoutMs = extra?.seekTimeoutMs ?? 1500;
+  const seekTimeoutMs = extra?.seekTimeoutMs ?? 4000;
+  const seekToleranceSec = extra?.seekToleranceSec ?? 0.015;
+  let hasActiveVideo = false;
+  let hasReadyVideo = false;
+  let hasNonVideoBase = false;
+
   for (const layer of layers) {
     if (extra?.shouldAbort?.()) return;
     const { clip, sourceTimeSec } = layer;
@@ -1931,11 +2224,25 @@ export async function renderFrameToCanvas(
       const asset = clip.assetId ? assetById.get(clip.assetId) : undefined;
       const url = asset ? resolveMediaUrl(asset) : null;
       if (asset && url) {
-        const entry = mediaPool.getVideo(asset, url);
-        await entry.ready;
+        hasActiveVideo = true;
+        const entry = mediaPool.getVideo(asset, url, "auto");
+        await seekVideoExact(
+          entry.element,
+          sourceTimeSec,
+          seekTimeoutMs,
+          seekToleranceSec,
+          extra?.shouldAbort,
+        );
         if (extra?.shouldAbort?.()) return;
-        await seekVideoExact(entry.element, sourceTimeSec, seekTimeoutMs);
-        if (extra?.shouldAbort?.()) return;
+        if (
+          entry.element.readyState >= 2 &&
+          entry.element.videoWidth > 0 &&
+          !entry.element.seeking
+        ) {
+          hasReadyVideo = true;
+        } else if (extra?.onMediaReady) {
+          mediaPool.notifyWhenVideoReady(entry, extra.onMediaReady);
+        }
       }
     } else if (clip.kind === "image") {
       const asset = clip.assetId ? assetById.get(clip.assetId) : undefined;
@@ -1944,11 +2251,33 @@ export async function renderFrameToCanvas(
         const entry = mediaPool.getImage(asset, url);
         await entry.ready;
         if (extra?.shouldAbort?.()) return;
+        if (entry.element.complete && entry.element.naturalWidth > 0) {
+          hasNonVideoBase = true;
+        } else if (extra?.onMediaReady) {
+          mediaPool.notifyWhenImageReady(entry, extra.onMediaReady);
+        }
       }
+    } else if (clip.kind === "generator") {
+      hasNonVideoBase = true;
     }
   }
 
   if (extra?.shouldAbort?.()) return;
+
+  // If the only visual base layer is a video still decoding after timeout and
+  // the canvas already holds a valid painted frame, hold that frame rather than
+  // flashing black — `onMediaReady` above will paint the new frame automatically
+  // as soon as Chromium finishes decoding it!
+  if (
+    extra?.preserveOnTransientBuffer &&
+    hasActiveVideo &&
+    !hasReadyVideo &&
+    !hasNonVideoBase &&
+    canvas.width === targetWidth &&
+    canvas.height === targetHeight
+  ) {
+    return;
+  }
 
   if (canvas.width !== targetWidth) canvas.width = targetWidth;
   if (canvas.height !== targetHeight) canvas.height = targetHeight;
@@ -1972,4 +2301,5 @@ export async function renderFrameToCanvas(
     useFastChroma,
     Boolean(options?.showSafeZones),
   );
+  extra?.onFrameStatus?.(!hasActiveVideo || hasReadyVideo);
 }
