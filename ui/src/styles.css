@@ -1,0 +1,198 @@
+@import "tailwindcss";
+
+@theme inline {
+  --color-background: var(--studio-bg);
+  --color-foreground: var(--studio-text);
+  --color-card: var(--studio-panel);
+  --color-card-foreground: var(--studio-text);
+  --color-popover: var(--studio-panel);
+  --color-popover-foreground: var(--studio-text);
+  --color-primary: var(--studio-accent);
+  --color-primary-foreground: var(--studio-accent-ink);
+  --color-secondary: var(--studio-surface);
+  --color-secondary-foreground: var(--studio-text);
+  --color-muted: var(--studio-surface);
+  --color-muted-foreground: var(--studio-text-secondary);
+  --color-accent: var(--studio-surface-2);
+  --color-accent-foreground: var(--studio-text);
+  --color-destructive: var(--studio-danger);
+  --color-destructive-foreground: #fff1f2;
+  --color-border: var(--studio-border);
+  --color-input: var(--studio-border-strong);
+  --color-ring: var(--studio-accent);
+  --radius-sm: 5px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+}
+
+/* Video Studio: CapCut / Instagram Edits Studio Dark Theme
+ * Zero external fonts or remote URLs (100% CSP default-src 'none' compliant).
+ */
+:root {
+  color-scheme: dark;
+  --studio-bg: #0b0c10;
+  --studio-panel: #12141b;
+  --studio-surface: #181b24;
+  --studio-surface-2: #202430;
+  --studio-surface-hover: #262b3a;
+  --studio-border: rgba(255, 255, 255, 0.08);
+  --studio-border-strong: rgba(255, 255, 255, 0.15);
+  --studio-text: #f3f5f8;
+  --studio-text-secondary: #a1aab8;
+  --studio-text-muted: #6e7787;
+  --studio-accent: #22d3ee;
+  --studio-accent-hover: #38e0fa;
+  --studio-accent-ink: #041318;
+  --studio-accent-soft: rgba(34, 211, 238, 0.14);
+  --studio-accent-ring: rgba(34, 211, 238, 0.42);
+  --studio-danger: #f43f5e;
+  --studio-danger-soft: rgba(244, 63, 94, 0.14);
+  --studio-success: #10b981;
+  --studio-warning: #f59e0b;
+
+  --studio-font: var(
+    --font-sans,
+    -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    Inter,
+    Roboto,
+    sans-serif
+  );
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@layer base {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+    border-color: var(--studio-border);
+  }
+
+  html,
+  body,
+  #root {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--studio-bg);
+    color: var(--studio-text);
+    font-family: var(--studio-font);
+    font-size: 13px;
+    line-height: 1.4;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+
+  input,
+  textarea,
+  select,
+  code {
+    font-family: inherit;
+    user-select: text;
+  }
+
+  button {
+    font-family: inherit;
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Crisp obsidian scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 99px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+/* Preview viewport subtle studio radial backdrop */
+.studio-stage-backdrop {
+  background:
+    radial-gradient(circle at 50% 42%, rgba(34, 211, 238, 0.055), transparent 62%),
+    var(--studio-bg);
+}
+
+/* Locked track diagonal hatching */
+.studio-track-locked {
+  background: repeating-linear-gradient(
+    -45deg,
+    #0d0f15,
+    #0d0f15 6px,
+    #11141c 6px,
+    #11141c 12px
+  );
+}
+
+/* Playhead top chevron */
+.studio-playhead-cap {
+  clip-path: polygon(0 0, 100% 0, 100% 60%, 50% 100%, 0 60%);
+}
+
+/* Clip transition corner wedges */
+.studio-transition-in {
+  border-top: 9px solid rgba(255, 255, 255, 0.6);
+  border-right: 9px solid transparent;
+}
+
+.studio-transition-out {
+  border-top: 9px solid rgba(255, 255, 255, 0.6);
+  border-left: 9px solid transparent;
+}
+
+/* Color-coded studio clip tones */
+.studio-clip-video {
+  background: linear-gradient(180deg, rgba(29, 78, 216, 0.54), rgba(15, 23, 42, 0.88));
+  border-left: 3px solid #38bdf8;
+}
+
+.studio-clip-overlay {
+  background: linear-gradient(180deg, rgba(79, 70, 229, 0.52), rgba(30, 27, 75, 0.88));
+  border-left: 3px solid #818cf8;
+}
+
+.studio-clip-text {
+  background: linear-gradient(180deg, rgba(180, 83, 9, 0.54), rgba(69, 26, 3, 0.88));
+  border-left: 3px solid #fbbf24;
+}
+
+.studio-clip-audio {
+  background: linear-gradient(180deg, rgba(4, 120, 87, 0.54), rgba(6, 46, 35, 0.9));
+  border-left: 3px solid #34d399;
+}
+
+.studio-clip-generator {
+  background: linear-gradient(180deg, rgba(109, 40, 217, 0.54), rgba(38, 17, 77, 0.88));
+  border-left: 3px solid #a78bfa;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

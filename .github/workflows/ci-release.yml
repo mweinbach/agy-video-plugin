@@ -1,0 +1,233 @@
+name: CI & Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  ci:
+    name: Build, Test & Package
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build UI and MCP server
+        run: npm run build
+
+      - name: Run tests
+        run: npm test
+
+      - name: Package portable plugin bundle
+        run: node scripts/package-plugin.mjs --skip-validate
+
+      - name: Verify bundle size, manifest footprint & ZIP integrity
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PLUGIN_NAME=$(node -p "JSON.parse(require('fs').readFileSync('plugin.json','utf8')).name")
+          PLUGIN_VERSION=$(node -p "JSON.parse(require('fs').readFileSync('plugin.json','utf8')).version")
+          ZIP_FILE="release/${PLUGIN_NAME}-v${PLUGIN_VERSION}.zip"
+          SHA_FILE="${ZIP_FILE}.sha256"
+
+          # 1. Verify single-file MCP App UI stays strictly under Antigravity's 10 MiB limit
+          HTML_BYTES=$(stat -c%s "dist/index.html")
+          MAX_HTML_BYTES=$((10 * 1024 * 1024))
+          echo "dist/index.html size: ${HTML_BYTES} bytes (limit: ${MAX_HTML_BYTES} bytes)"
+          if [ "${HTML_BYTES}" -ge "${MAX_HTML_BYTES}" ]; then
+            echo "::error::dist/index.html (${HTML_BYTES} bytes) exceeds Antigravity's 10 MiB resource limit."
+            exit 1
+          fi
+
+          # 2. Verify ZIP archive integrity and checksum
+          test -f "${ZIP_FILE}"
+          test -f "${SHA_FILE}"
+          unzip -t "${ZIP_FILE}"
+          (cd release && sha256sum -c "$(basename "${SHA_FILE}")")
+
+          # 3. Verify ZIP contains ONLY the 7 expected runtime files (no AGENTS.md, node_modules, src, or docs)
+          EXPECTED=$(printf '%s\n' \
+            "${PLUGIN_NAME}/README.md" \
+            "${PLUGIN_NAME}/assets/logo.svg" \
+            "${PLUGIN_NAME}/dist/index.html" \
+            "${PLUGIN_NAME}/mcp_config.json" \
+            "${PLUGIN_NAME}/plugin.json" \
+            "${PLUGIN_NAME}/scripts/server.mjs" \
+            "${PLUGIN_NAME}/skills/video-editor/SKILL.md" | sort)
+          ACTUAL=$(zipinfo -1 "${ZIP_FILE}" | grep -v '/$' | sort)
+          if [ "${ACTUAL}" != "${EXPECTED}" ]; then
+            echo "::error::Unexpected file list in ${ZIP_FILE}"
+            diff -u <(printf '%s\n' "${EXPECTED}") <(printf '%s\n' "${ACTUAL}") || true
+            exit 1
+          fi
+
+          # 4. Verify scripts/server.mjs preserves 0755 executable permissions inside the ZIP
+          SERVER_MODE=$(zipinfo -l "${ZIP_FILE}" "${PLUGIN_NAME}/scripts/server.mjs" | awk -v f="${PLUGIN_NAME}/scripts/server.mjs" '$NF == f {print $1}')
+          echo "scripts/server.mjs ZIP mode: ${SERVER_MODE}"
+          if [[ "${SERVER_MODE}" != -rwxr-xr-x ]]; then
+            echo "::error::Expected scripts/server.mjs mode -rwxr-xr-x in ZIP, got ${SERVER_MODE}"
+            exit 1
+          fi
+
+          echo "Bundle verification passed: ${ZIP_FILE} ($(stat -c%s "${ZIP_FILE}") bytes)"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-release-bundle
+          path: |
+            release/agy-video-plugin-v*.zip
+            release/agy-video-plugin-v*.zip.sha256
+          retention-days: 14
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: ci
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download packaged release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: plugin-release-bundle
+          path: release
+
+      - name: Verify tag matches plugin.json version & draft release notes
+        id: meta
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          PLUGIN_NAME=$(node -p "JSON.parse(require('fs').readFileSync('plugin.json','utf8')).name")
+          PLUGIN_VERSION=$(node -p "JSON.parse(require('fs').readFileSync('plugin.json','utf8')).version")
+          EXPECTED_TAG="v${PLUGIN_VERSION}"
+
+          if [ "${TAG_NAME}" != "${EXPECTED_TAG}" ]; then
+            echo "::error::Git tag '${TAG_NAME}' does not match plugin.json version '${EXPECTED_TAG}'."
+            exit 1
+          fi
+
+          ZIP_NAME="${PLUGIN_NAME}-v${PLUGIN_VERSION}.zip"
+          ZIP_PATH="release/${ZIP_NAME}"
+          SHA_PATH="${ZIP_PATH}.sha256"
+          test -f "${ZIP_PATH}"
+          test -f "${SHA_PATH}"
+
+          ZIP_SIZE_KB=$(awk -v b="$(stat -c%s "${ZIP_PATH}")" 'BEGIN { printf "%.1f KiB", b / 1024 }')
+          SHA256=$(awk '{print $1}' "${SHA_PATH}")
+          DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${TAG_NAME}/${ZIP_NAME}"
+          IS_PRERELEASE="false"
+          if [[ "${TAG_NAME}" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          {
+            echo "zip_path=${ZIP_PATH}"
+            echo "sha_path=${SHA_PATH}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+          } >> "${GITHUB_OUTPUT}"
+
+          cat > release/release-notes.md <<EOF
+          ## Video Studio (\`${PLUGIN_NAME}\`) ${TAG_NAME}
+
+          Self-contained, cross-platform (**macOS + Windows**) Antigravity MCP App video editor — **${ZIP_SIZE_KB}** zipped, zero \`npm install\`, zero \`node_modules\`, and zero required external binaries (\`ffmpeg\` not needed). Antigravity runs the bundled MCP server using its built-in Node.js runtime.
+
+          ### One-Line Install (No Git or npm Required)
+
+          **macOS (Terminal):**
+          \`\`\`bash
+          mkdir -p ~/.gemini/config/plugins && curl -fsSL "${DOWNLOAD_URL}" -o "/tmp/${ZIP_NAME}" && rm -rf ~/.gemini/config/plugins/${PLUGIN_NAME} && unzip -qo "/tmp/${ZIP_NAME}" -d ~/.gemini/config/plugins && rm -f "/tmp/${ZIP_NAME}"
+          \`\`\`
+
+          **Windows (PowerShell):**
+          \`\`\`powershell
+          \$p = "\$env:USERPROFILE\\.gemini\\config\\plugins"; \$z = "\$env:TEMP\\${ZIP_NAME}"; New-Item -ItemType Directory -Force -Path \$p | Out-Null; Invoke-WebRequest -Uri "${DOWNLOAD_URL}" -OutFile \$z; Remove-Item -Recurse -Force "\$p\\${PLUGIN_NAME}" -ErrorAction SilentlyContinue; Expand-Archive -Path \$z -DestinationPath \$p -Force; Remove-Item -Force \$z
+          \`\`\`
+
+          **Or unzip anywhere & install with the Antigravity CLI:**
+          \`\`\`bash
+          unzip "${ZIP_NAME}" && agy plugin install ./${PLUGIN_NAME}
+          \`\`\`
+
+          After installing (or upgrading), Antigravity discovers new plugins automatically. When upgrading an already-running install, restart \`agy-video-plugin_app\` from **Customizations > Installed > Video Studio > MCP > Restart**.
+
+          > **Note on local transcription models:** Optional local Whisper / speech models are **not** bundled in this ~${ZIP_SIZE_KB} archive. They are downloaded on demand inside Video Studio into \`\${PLUGIN_DATA}/models/\` and persist across plugin upgrades.
+
+          ### Verification
+
+          - **Archive:** \`${ZIP_NAME}\` (${ZIP_SIZE_KB})
+          - **SHA-256:** \`${SHA256}\`
+
+          \`\`\`bash
+          # macOS
+          shasum -a 256 -c ${ZIP_NAME}.sha256
+
+          # Windows (PowerShell)
+          (Get-FileHash .\\${ZIP_NAME} -Algorithm SHA256).Hash.ToLower() -eq "${SHA256}"
+          \`\`\`
+          EOF
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+          ZIP_PATH: ${{ steps.meta.outputs.zip_path }}
+          SHA_PATH: ${{ steps.meta.outputs.sha_path }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" "${ZIP_PATH}" "${SHA_PATH}" --clobber
+            gh release edit "${TAG_NAME}" --notes-file release/release-notes.md
+          else
+            EXTRA_ARGS=()
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
+            gh release create "${TAG_NAME}" \
+              "${ZIP_PATH}" \
+              "${SHA_PATH}" \
+              --title "Video Studio ${TAG_NAME}" \
+              --notes-file release/release-notes.md \
+              "${EXTRA_ARGS[@]}"
+          fi

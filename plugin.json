@@ -1,0 +1,28 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agy-video-plugin",
+  "displayName": "Video Studio",
+  "version": "0.1.0",
+  "description": "Agent-driven, self-contained video editor for Antigravity with a CapCut-style multitrack timeline, live canvas preview, animated captions, color presets, and cross-platform MP4/WebM export.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open Video Studio and turn the clips in my workspace into a punchy 9:16 reel with animated captions",
+    "Create a 15-second vertical teaser in Video Studio with bold pop captions, smooth transitions, and cinematic grading",
+    "Tighten the pacing on my active Video Studio timeline, add hook captions, and export to MP4"
+  ],
+  "author": {
+    "name": "mweinbach",
+    "url": "https://github.com/mweinbach"
+  },
+  "homepage": "https://github.com/mweinbach/agy-video-plugin#readme",
+  "repository": "https://github.com/mweinbach/agy-video-plugin",
+  "license": "MIT",
+  "keywords": [
+    "video",
+    "video-editor",
+    "reels",
+    "captions",
+    "timeline",
+    "mcp-app"
+  ]
+}
