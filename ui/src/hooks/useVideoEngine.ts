@@ -46,6 +46,41 @@ const DEFAULT_STATS: EngineStats = {
   previewScale: 1,
 };
 
+/**
+ * Throttle continuous playback React state commits to ~12.5 Hz so top-level
+ * panels don't re-render 60 times/sec while 60fps subscribers keep the timeline
+ * playhead needle and timecode readout silky smooth.
+ */
+const PLAYBACK_REACT_THROTTLE_MS = 80;
+
+function hasDiscreteStateChange(
+  prev: EnginePlaybackState,
+  next: EnginePlaybackState,
+): boolean {
+  if (
+    prev.isPlaying !== next.isPlaying ||
+    prev.durationSec !== next.durationSec ||
+    prev.playbackRate !== next.playbackRate ||
+    prev.muted !== next.muted ||
+    prev.volume !== next.volume
+  ) {
+    return true;
+  }
+  const prevLoop = prev.loopRange ?? null;
+  const nextLoop = next.loopRange ?? null;
+  if (prevLoop === null && nextLoop === null) return false;
+  if (prevLoop === null || nextLoop === null) return true;
+  return prevLoop.inSec !== nextLoop.inSec || prevLoop.outSec !== nextLoop.outSec;
+}
+
+function statsEqual(a: EngineStats, b: EngineStats): boolean {
+  return (
+    a.pooledVideos === b.pooledVideos &&
+    a.pooledImages === b.pooledImages &&
+    a.previewScale === b.previewScale
+  );
+}
+
 export function useVideoEngine({
   project,
   resolveMediaUrl,
@@ -57,11 +92,29 @@ export function useVideoEngine({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const projectRef = useRef<VideoProject | null>(project);
   projectRef.current = project;
+  const lastAppliedProjectRef = useRef<VideoProject | null>(null);
   const showSafeZonesRef = useRef(showSafeZones);
   showSafeZonesRef.current = showSafeZones;
   const selectedClipIdRef = useRef(selectedClipId);
   selectedClipIdRef.current = selectedClipId;
   const enrichedAssetsRef = useRef<Set<string>>(new Set());
+  const pendingEnrichmentsRef = useRef<
+    Map<
+      string,
+      {
+        projectId: string;
+        patch: Partial<Pick<MediaAsset, "thumbnailDataUrl" | "waveform">>;
+      }
+    >
+  >(new Map());
+
+  const liveStateRef = useRef<EnginePlaybackState>(DEFAULT_PLAYBACK_STATE);
+  const lastCommittedStateRef = useRef<EnginePlaybackState>(DEFAULT_PLAYBACK_STATE);
+  const lastCommitWallMsRef = useRef(0);
+  const throttleTimerRef = useRef<number | null>(null);
+  const playbackSubscribersRef = useRef<
+    Set<(state: EnginePlaybackState) => void>
+  >(new Set());
 
   const [playbackState, setPlaybackState] = useState<EnginePlaybackState>(
     DEFAULT_PLAYBACK_STATE,
@@ -72,63 +125,149 @@ export function useVideoEngine({
     useState<PreviewQuality>("auto");
   const [engineStats, setEngineStats] = useState<EngineStats>(DEFAULT_STATS);
 
+  const commitStatsIfChanged = useCallback((engine: IVideoEngine | null) => {
+    if (!engine?.getStats) return;
+    const next = engine.getStats();
+    setEngineStats((prev) => (statsEqual(prev, next) ? prev : next));
+  }, []);
+
+  const subscribePlayback = useCallback(
+    (listener: (state: EnginePlaybackState) => void): (() => void) => {
+      playbackSubscribersRef.current.add(listener);
+      return () => {
+        playbackSubscribersRef.current.delete(listener);
+      };
+    },
+    [],
+  );
+
+  const getCurrentTimeSec = useCallback((): number => {
+    return (
+      engineRef.current?.getPlaybackState().currentTimeSec ??
+      liveStateRef.current.currentTimeSec
+    );
+  }, []);
+
+  const getPlaybackState = useCallback((): EnginePlaybackState => {
+    return engineRef.current?.getPlaybackState() ?? liveStateRef.current;
+  }, []);
+
   useEffect(() => {
     const engine = createVideoEngine(resolveMediaUrl);
     engineRef.current = engine;
     setEngineCapabilities(engine.getCapabilities());
-    setPlaybackState(engine.getPlaybackState());
+
+    const initialState = engine.getPlaybackState();
+    liveStateRef.current = initialState;
+    lastCommittedStateRef.current = initialState;
+    setPlaybackState(initialState);
+
     if (engine.getPreviewQuality) {
       setPreviewQualityState(engine.getPreviewQuality());
     }
-    if (engine.getStats) {
-      setEngineStats(engine.getStats());
+    commitStatsIfChanged(engine);
+
+    const typedEngine = engine as VideoEngine;
+    if (typeof typedEngine.setPreviewOptions === "function") {
+      typedEngine.setPreviewOptions({
+        showSafeZones: showSafeZonesRef.current,
+        selectedClipId: selectedClipIdRef.current,
+      });
     }
 
     if (canvasRef.current) {
       engine.attachCanvas(canvasRef.current);
     }
     if (projectRef.current) {
+      lastAppliedProjectRef.current = projectRef.current;
       engine.setProject(projectRef.current);
     }
 
     const unsubscribe = engine.onStateChange((state) => {
-      setPlaybackState(state);
-      if (engine.getStats) {
-        setEngineStats(engine.getStats());
+      liveStateRef.current = state;
+
+      // Immediate 60fps fan-out for direct DOM subscribers (playhead needle & timecode).
+      for (const listener of playbackSubscribersRef.current) {
+        try {
+          listener(state);
+        } catch {
+          // Ignore subscriber errors.
+        }
+      }
+
+      const discreteChanged = hasDiscreteStateChange(
+        lastCommittedStateRef.current,
+        state,
+      );
+
+      // Discrete transitions and paused seeks commit to React immediately.
+      if (discreteChanged || !state.isPlaying) {
+        if (throttleTimerRef.current !== null) {
+          window.clearTimeout(throttleTimerRef.current);
+          throttleTimerRef.current = null;
+        }
+        lastCommitWallMsRef.current = performance.now();
+        lastCommittedStateRef.current = state;
+        setPlaybackState(state);
+        if (discreteChanged) {
+          commitStatsIfChanged(engine);
+        }
+        return;
+      }
+
+      // During continuous playback, throttle React tree commits to ~12.5 Hz.
+      const now = performance.now();
+      const elapsed = now - lastCommitWallMsRef.current;
+      if (elapsed >= PLAYBACK_REACT_THROTTLE_MS) {
+        if (throttleTimerRef.current !== null) {
+          window.clearTimeout(throttleTimerRef.current);
+          throttleTimerRef.current = null;
+        }
+        lastCommitWallMsRef.current = now;
+        lastCommittedStateRef.current = state;
+        setPlaybackState(state);
+      } else if (throttleTimerRef.current === null) {
+        throttleTimerRef.current = window.setTimeout(() => {
+          throttleTimerRef.current = null;
+          const latest = liveStateRef.current;
+          lastCommitWallMsRef.current = performance.now();
+          lastCommittedStateRef.current = latest;
+          setPlaybackState(latest);
+        }, PLAYBACK_REACT_THROTTLE_MS - elapsed);
       }
     });
 
     return () => {
+      if (throttleTimerRef.current !== null) {
+        window.clearTimeout(throttleTimerRef.current);
+        throttleTimerRef.current = null;
+      }
       unsubscribe();
       engine.dispose();
       engineRef.current = null;
+      lastAppliedProjectRef.current = null;
     };
-  }, [resolveMediaUrl]);
+  }, [resolveMediaUrl, commitStatsIfChanged]);
 
   const setCanvasElement = useCallback((el: HTMLCanvasElement | null) => {
     canvasRef.current = el;
     const engine = engineRef.current;
     if (!engine) return;
+    // VideoEngine.attachCanvas already renders the current frame when paused
+    // without colliding with active playback.
     engine.attachCanvas(el);
-    const current = projectRef.current;
-    if (el && current) {
-      const time = engine.getPlaybackState().currentTimeSec;
-      void engine.renderFrame(current, time, el, {
-        showSafeZones: showSafeZonesRef.current,
-        selectedClipId: selectedClipIdRef.current,
-      });
-    }
   }, []);
 
-  const setPreviewQuality = useCallback((quality: PreviewQuality) => {
-    setPreviewQualityState(quality);
-    const engine = engineRef.current;
-    if (!engine) return;
-    engine.setPreviewQuality?.(quality);
-    if (engine.getStats) {
-      setEngineStats(engine.getStats());
-    }
-  }, []);
+  const setPreviewQuality = useCallback(
+    (quality: PreviewQuality) => {
+      setPreviewQualityState(quality);
+      const engine = engineRef.current;
+      if (!engine) return;
+      engine.setPreviewQuality?.(quality);
+      commitStatsIfChanged(engine);
+    },
+    [commitStatsIfChanged],
+  );
 
   const setPlaybackRate = useCallback((rate: number) => {
     const engine = engineRef.current as VideoEngine | null;
@@ -137,132 +276,175 @@ export function useVideoEngine({
     }
   }, []);
 
+  // Push project updates to engine only when project reference actually changes.
+  // Never fire an extra renderFrame here: setProject renders when paused and lets
+  // the engine's single-flight rAF loop pick up changes smoothly during playback.
   useEffect(() => {
     const engine = engineRef.current;
     if (!engine) return;
+    if (lastAppliedProjectRef.current === project) return;
+    lastAppliedProjectRef.current = project;
     engine.setProject(project);
-    if (!project) return;
+  }, [project]);
 
-    const state = engine.getPlaybackState();
-    const clampedTime =
-      project.durationSec > 0
-        ? Math.min(state.currentTimeSec, project.durationSec)
-        : 0;
-
-    if (canvasRef.current) {
-      void engine.renderFrame(project, clampedTime, canvasRef.current, {
-        showSafeZones,
-        selectedClipId,
-        isPlaying: state.isPlaying,
-      });
+  // Sync preview overlay options cleanly without ever calling setProject or
+  // colliding with active playback rendering.
+  useEffect(() => {
+    const engine = engineRef.current as VideoEngine | null;
+    if (!engine) return;
+    if (typeof engine.setPreviewOptions === "function") {
+      engine.setPreviewOptions({ showSafeZones, selectedClipId });
+      return;
     }
-  }, [project, showSafeZones, selectedClipId]);
+    const current = projectRef.current;
+    if (current && canvasRef.current && !engine.getPlaybackState().isPlaying) {
+      void engine.renderFrame(
+        current,
+        engine.getPlaybackState().currentTimeSec,
+        canvasRef.current,
+        {
+          showSafeZones,
+          selectedClipId,
+          isPlaying: false,
+        },
+      );
+    }
+  }, [showSafeZones, selectedClipId]);
 
   const assetsSignature = project
     ? `${project.id}:${project.assets.map((a) => a.id).join(",")}`
     : "";
 
+  // Preload newly added assets without disturbing active playback.
   useEffect(() => {
     const engine = engineRef.current;
     const current = projectRef.current;
-    if (!engine || !current) return;
+    if (!engine || !current || current.assets.length === 0) return;
 
     let cancelled = false;
-
-    void engine.preloadAssets(current).then(async () => {
+    void engine.preloadAssets(current).then(() => {
       if (cancelled) return;
-      if (engine.getStats) {
-        setEngineStats(engine.getStats());
-      }
+      commitStatsIfChanged(engine);
       const state = engine.getPlaybackState();
-      if (!state.isPlaying && canvasRef.current) {
-        await engine.renderFrame(current, state.currentTimeSec, canvasRef.current, {
-          showSafeZones: showSafeZonesRef.current,
-          selectedClipId: selectedClipIdRef.current,
-        });
-      }
-
-      if (!onAssetMetadataEnriched) return;
-      for (const asset of current.assets) {
-        if (cancelled) break;
-        const key = `${current.id}:${asset.id}`;
-        if (enrichedAssetsRef.current.has(key)) continue;
-
-        const needsThumb =
-          !asset.thumbnailDataUrl &&
-          (asset.kind === "video" || asset.kind === "image") &&
-          typeof engine.generateThumbnail === "function";
-        const needsWave =
-          (!asset.waveform || asset.waveform.length === 0) &&
-          (asset.kind === "audio" ||
-            (asset.kind === "video" && asset.hasAudio !== false)) &&
-          typeof engine.extractWaveform === "function";
-
-        if (!needsThumb && !needsWave) continue;
-        enrichedAssetsRef.current.add(key);
-
-        const patch: Partial<Pick<MediaAsset, "thumbnailDataUrl" | "waveform">> =
-          {};
-        if (needsThumb && engine.generateThumbnail) {
-          try {
-            const thumb = await engine.generateThumbnail(
-              asset,
-              Math.min(0.4, asset.durationSec * 0.25),
-            );
-            if (thumb) patch.thumbnailDataUrl = thumb;
-          } catch {
-            // Skip thumbnail error.
-          }
-        }
-        if (needsWave && engine.extractWaveform) {
-          try {
-            const wave = await engine.extractWaveform(asset, 64);
-            if (wave && wave.length > 0) patch.waveform = wave;
-          } catch {
-            // Skip waveform error.
-          }
-        }
-        if (!cancelled && (patch.thumbnailDataUrl || patch.waveform)) {
-          onAssetMetadataEnriched(asset.id, patch);
-        }
+      if (!state.isPlaying && canvasRef.current && projectRef.current?.id === current.id) {
+        void engine.renderFrame(
+          projectRef.current,
+          state.currentTimeSec,
+          canvasRef.current,
+          {
+            showSafeZones: showSafeZonesRef.current,
+            selectedClipId: selectedClipIdRef.current,
+            isPlaying: false,
+          },
+        );
       }
     });
 
     return () => {
       cancelled = true;
     };
-  }, [assetsSignature, onAssetMetadataEnriched]);
+  }, [assetsSignature, commitStatsIfChanged]);
 
+  // Defer thumbnail & waveform enrichment strictly outside active playback so
+  // heavy decodeAudioData / secondary video seeks never stall realtime playback
+  // or trigger setActiveProject churn mid-play.
   useEffect(() => {
+    if (playbackState.isPlaying) return;
     const engine = engineRef.current;
     const current = projectRef.current;
-    if (!engine || !current || !canvasRef.current) return;
-    if (!playbackState.isPlaying && showSafeZones) {
-      void engine.renderFrame(
-        current,
-        playbackState.currentTimeSec,
-        canvasRef.current,
-        {
-          showSafeZones: true,
-          selectedClipId: selectedClipIdRef.current,
-        },
-      );
+    if (!engine || !current || !onAssetMetadataEnriched) return;
+
+    // Flush any enrichment results that completed while playback was running.
+    if (pendingEnrichmentsRef.current.size > 0) {
+      for (const [assetId, entry] of pendingEnrichmentsRef.current.entries()) {
+        if (entry.projectId === current.id) {
+          onAssetMetadataEnriched(assetId, entry.patch);
+        }
+      }
+      pendingEnrichmentsRef.current.clear();
     }
-  }, [playbackState.isPlaying, playbackState.currentTimeSec, showSafeZones]);
+
+    if (current.assets.length === 0) return;
+
+    let cancelled = false;
+
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        for (const asset of current.assets) {
+          if (cancelled || engine.getPlaybackState().isPlaying) break;
+          const thumbKey = `${current.id}:${asset.id}:thumb`;
+          const waveKey = `${current.id}:${asset.id}:wave`;
+
+          const needsThumb =
+            !enrichedAssetsRef.current.has(thumbKey) &&
+            !asset.thumbnailDataUrl &&
+            (asset.kind === "video" || asset.kind === "image") &&
+            typeof engine.generateThumbnail === "function";
+          const needsWave =
+            !enrichedAssetsRef.current.has(waveKey) &&
+            (!asset.waveform || asset.waveform.length === 0) &&
+            (asset.kind === "audio" ||
+              (asset.kind === "video" && asset.hasAudio !== false)) &&
+            typeof engine.extractWaveform === "function";
+
+          if (!needsThumb && !needsWave) continue;
+
+          const patch: Partial<
+            Pick<MediaAsset, "thumbnailDataUrl" | "waveform">
+          > = {};
+
+          if (needsThumb && engine.generateThumbnail) {
+            if (cancelled || engine.getPlaybackState().isPlaying) break;
+            enrichedAssetsRef.current.add(thumbKey);
+            try {
+              const thumb = await engine.generateThumbnail(
+                asset,
+                Math.min(0.4, asset.durationSec * 0.25),
+              );
+              if (thumb) patch.thumbnailDataUrl = thumb;
+            } catch {
+              // Marked in enrichedAssetsRef so failed thumbnails never retry in a loop.
+            }
+          }
+
+          if (needsWave && engine.extractWaveform) {
+            if (!cancelled && !engine.getPlaybackState().isPlaying) {
+              enrichedAssetsRef.current.add(waveKey);
+              try {
+                const wave = await engine.extractWaveform(asset, 64);
+                if (wave && wave.length > 0) patch.waveform = wave;
+              } catch {
+                // Marked in enrichedAssetsRef so failed waveforms never retry in a loop.
+              }
+            }
+          }
+
+          if (patch.thumbnailDataUrl || patch.waveform) {
+            if (cancelled || engine.getPlaybackState().isPlaying) {
+              const existing = pendingEnrichmentsRef.current.get(asset.id);
+              pendingEnrichmentsRef.current.set(asset.id, {
+                projectId: current.id,
+                patch: { ...(existing?.patch ?? {}), ...patch },
+              });
+            } else {
+              onAssetMetadataEnriched(asset.id, patch);
+            }
+          }
+        }
+      })();
+    }, 320);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [assetsSignature, playbackState.isPlaying, onAssetMetadataEnriched]);
 
   const play = useCallback(async (startSec?: number) => {
     const engine = engineRef.current;
     const current = projectRef.current;
     if (!engine || !current) return;
-    const state = engine.getPlaybackState();
-    const target =
-      startSec !== undefined
-        ? startSec
-        : current.durationSec > 0 &&
-            state.currentTimeSec >= current.durationSec - 0.04
-          ? 0
-          : state.currentTimeSec;
-    await engine.play(target);
+    await engine.play(startSec);
   }, []);
 
   const pause = useCallback(() => {
@@ -283,19 +465,9 @@ export function useVideoEngine({
     const engine = engineRef.current;
     const current = projectRef.current;
     if (!engine) return;
-    const clamped = Math.max(
-      0,
-      current
-        ? Math.min(timeSec, Math.max(current.durationSec, timeSec))
-        : timeSec,
-    );
+    const maxSec = current ? Math.max(0, current.durationSec) : Math.max(0, timeSec);
+    const clamped = Math.max(0, Math.min(timeSec, maxSec));
     await engine.seek(clamped);
-    if (current && canvasRef.current && showSafeZonesRef.current) {
-      await engine.renderFrame(current, clamped, canvasRef.current, {
-        showSafeZones: true,
-        selectedClipId: selectedClipIdRef.current,
-      });
-    }
   }, []);
 
   const stepFrame = useCallback(
@@ -382,6 +554,9 @@ export function useVideoEngine({
   return {
     setCanvasElement,
     playbackState,
+    subscribePlayback,
+    getCurrentTimeSec,
+    getPlaybackState,
     engineCapabilities,
     previewQuality,
     setPreviewQuality,

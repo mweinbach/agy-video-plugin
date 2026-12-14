@@ -68,11 +68,12 @@ const DUCK_RELEASE_SEC = 0.25;
  * (non-ducked audible voice/video clips and/or persisted transcript segments) so
  * music/beat clips with `duckUnderSpeech: true` smoothly dip underneath speech.
  */
-function computeSpeechWindows(
+export function computeSpeechWindows(
   project: VideoProject,
-  audible: Array<{ clip: Clip; track: Track; asset?: MediaAsset }>,
+  audible?: Array<{ clip: Clip; track: Track; asset?: MediaAsset }>,
 ): Array<[number, number]> {
-  const hasDuckedClip = audible.some((item) => Boolean(item.clip.duckUnderSpeech));
+  const list = audible ?? getAudibleClips(project);
+  const hasDuckedClip = list.some((item) => Boolean(item.clip.duckUnderSpeech));
   if (!hasDuckedClip) return [];
 
   const raw: Array<[number, number]> = [];
@@ -95,7 +96,7 @@ function computeSpeechWindows(
   }
 
   // 2. Audible video/audio clips NOT marked `duckUnderSpeech` (voiceover / dialogue A-roll).
-  for (const { clip } of audible) {
+  for (const { clip } of list) {
     if (clip.duckUnderSpeech) continue;
     if (clip.kind === "video" || clip.kind === "audio") {
       raw.push([clip.startSec, clip.startSec + clip.durationSec]);
@@ -115,6 +116,56 @@ function computeSpeechWindows(
     }
   }
   return merged;
+}
+
+/**
+ * Evaluates exact real-time linear gain in [0, 1] for a streaming `<video>` or
+ * `<audio>` element at `timelineSec`, applying master mute/volume, clip & track
+ * volume, linear fade-in/out envelopes, and smooth speech auto-ducking.
+ */
+export function computeRealtimeClipGain(
+  clip: Clip,
+  track: Track,
+  timelineSec: number,
+  masterVolume: number,
+  masterMuted: boolean,
+  speechWindows: Array<[number, number]>,
+): number {
+  if (masterMuted || clip.muted || track.muted) return 0;
+  const base = clamp(clip.volume * track.volume * masterVolume, 0, 1);
+  if (base <= 0.001) return 0;
+
+  const localT = clamp(timelineSec - clip.startSec, 0, clip.durationSec);
+  const safeFadeIn = clamp(clip.fadeInSec, 0, clip.durationSec * 0.5);
+  const safeFadeOut = clamp(clip.fadeOutSec, 0, clip.durationSec * 0.5);
+
+  let fadeMult = 1;
+  if (safeFadeIn > 0.001 && localT < safeFadeIn) {
+    fadeMult *= clamp(localT / safeFadeIn, 0, 1);
+  }
+  const rem = clip.durationSec - localT;
+  if (safeFadeOut > 0.001 && rem < safeFadeOut) {
+    fadeMult *= clamp(rem / safeFadeOut, 0, 1);
+  }
+
+  let duckMult = 1;
+  if (clip.duckUnderSpeech && speechWindows.length > 0) {
+    for (const [sStart, sEnd] of speechWindows) {
+      if (timelineSec >= sStart && timelineSec <= sEnd) {
+        duckMult = DUCK_GAIN_RATIO;
+        break;
+      }
+      if (timelineSec >= sStart - DUCK_ATTACK_SEC && timelineSec < sStart) {
+        const t = (timelineSec - (sStart - DUCK_ATTACK_SEC)) / DUCK_ATTACK_SEC;
+        duckMult = Math.min(duckMult, 1 - t * (1 - DUCK_GAIN_RATIO));
+      } else if (timelineSec > sEnd && timelineSec <= sEnd + DUCK_RELEASE_SEC) {
+        const t = (timelineSec - sEnd) / DUCK_RELEASE_SEC;
+        duckMult = Math.min(duckMult, DUCK_GAIN_RATIO + t * (1 - DUCK_GAIN_RATIO));
+      }
+    }
+  }
+
+  return clamp(base * fadeMult * duckMult, 0, 1);
 }
 
 /**
@@ -481,14 +532,33 @@ export class AudioBufferCache {
   }
 }
 
+interface CachedAudioStreamEntry {
+  url: string;
+  element: HTMLAudioElement;
+  wasActive: boolean;
+  activeClipId: string | null;
+  lastResyncWallMs: number;
+  playPending: boolean;
+  playEpoch: number;
+}
+
+const MAX_POOLED_AUDIO_STREAMS = 16;
+
 /**
- * Real-time WebAudio preview mixer synchronized with VideoEngine playback.
+ * Real-time preview audio mixer synchronized with VideoEngine playback.
+ *
+ * - **Video clips**: streamed & played natively by the pooled `HTMLVideoElement`
+ *   (HTTP 206 byte ranges, zero full-file `decodeAudioData` stalls, zero double audio!).
+ * - **Audio-only clips**: streamed natively via lightweight pooled `HTMLAudioElement`s
+ *   with smooth per-frame fade/ducking volume & drift-guarded sync.
+ * - **Procedural `"beat"` generators**: synthesized sample-accurately via WebAudio.
  */
 export class RealtimeAudioMixer {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
   private activeNodes: AudioNode[] = [];
+  private audioStreams = new Map<string, CachedAudioStreamEntry>();
   private volume = 1;
   private muted = false;
   private playSessionId = 0;
@@ -512,6 +582,64 @@ export class RealtimeAudioMixer {
     return this.ctx;
   }
 
+  private getAudioStream(assetId: string, url: string): CachedAudioStreamEntry | null {
+    if (typeof document === "undefined") return null;
+    const existing = this.audioStreams.get(assetId);
+    if (existing && existing.url === url) {
+      this.audioStreams.delete(assetId);
+      this.audioStreams.set(assetId, existing);
+      return existing;
+    }
+    if (existing) {
+      this.releaseAudioElement(existing.element);
+      this.audioStreams.delete(assetId);
+    } else {
+      while (this.audioStreams.size >= MAX_POOLED_AUDIO_STREAMS) {
+        let victimKey: string | undefined;
+        for (const [k, entry] of this.audioStreams) {
+          if (entry.element.paused) {
+            victimKey = k;
+            break;
+          }
+        }
+        if (victimKey === undefined) victimKey = this.audioStreams.keys().next().value;
+        if (victimKey === undefined) break;
+        const victim = this.audioStreams.get(victimKey);
+        if (victim) this.releaseAudioElement(victim.element);
+        this.audioStreams.delete(victimKey);
+      }
+    }
+
+    const audio = document.createElement("audio");
+    audio.crossOrigin = "anonymous";
+    audio.preload = "auto";
+    audio.muted = true;
+    audio.src = url;
+    audio.load();
+
+    const entry: CachedAudioStreamEntry = {
+      url,
+      element: audio,
+      wasActive: false,
+      activeClipId: null,
+      lastResyncWallMs: -10000,
+      playPending: false,
+      playEpoch: 0,
+    };
+    this.audioStreams.set(assetId, entry);
+    return entry;
+  }
+
+  private releaseAudioElement(audio: HTMLAudioElement): void {
+    try {
+      audio.pause();
+      audio.removeAttribute("src");
+      audio.load();
+    } catch {
+      // Ignore cleanup errors.
+    }
+  }
+
   setMasterAudio(volume: number, muted: boolean): void {
     this.volume = clamp(volume, 0, 1);
     this.muted = Boolean(muted);
@@ -519,42 +647,59 @@ export class RealtimeAudioMixer {
       const target = this.muted ? 0 : this.volume;
       this.masterGain.gain.setValueAtTime(target, this.ctx.currentTime);
     }
+    if (this.muted) {
+      for (const entry of this.audioStreams.values()) {
+        entry.element.muted = true;
+      }
+    }
   }
 
   getMasterAudio(): { volume: number; muted: boolean } {
     return { volume: this.volume, muted: this.muted };
   }
 
-  hasDecodedAudio(url: string): boolean {
-    const cached = this.cache.getCached(url);
-    return cached !== undefined && cached !== null;
+  /**
+   * Video clips always stream audio directly via their pooled `HTMLVideoElement`
+   * during realtime preview, so this returns `false` to prevent double audio.
+   */
+  hasDecodedAudio(_url: string): boolean {
+    return false;
   }
 
+  /**
+   * Lightweight preload for streaming audio-only clips (never downloads or runs
+   * `decodeAudioData` on full MP4/video files during preview!).
+   */
   async preloadProjectAudio(
     project: VideoProject,
     resolveMediaUrl: MediaUrlResolver,
   ): Promise<void> {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
-    const items = getAudibleClips(project);
-    const urls = new Set<string>();
-    for (const item of items) {
-      if (item.asset) {
-        const url = resolveMediaUrl(item.asset);
-        if (url) urls.add(url);
-      }
+    let budget = MAX_POOLED_AUDIO_STREAMS;
+    for (const asset of project.assets) {
+      if (asset.kind !== "audio" || budget <= 0) continue;
+      const url = resolveMediaUrl(asset);
+      if (!url) continue;
+      budget -= 1;
+      this.getAudioStream(asset.id, url);
     }
-    await Promise.allSettled(
-      Array.from(urls).map((url) => this.cache.load(url, ctx)),
-    );
   }
 
+  /**
+   * Starts procedural `"beat"` generator synthesis (if any beat clips exist).
+   * Streaming audio-only clips are driven smoothly each tick by `syncStreamingAudio()`.
+   */
   async start(
     project: VideoProject,
     startTimeSec: number,
-    resolveMediaUrl: MediaUrlResolver,
+    _resolveMediaUrl: MediaUrlResolver,
   ): Promise<void> {
-    this.stop();
+    this.stopBeatsOnly();
+    const audible = getAudibleClips(project);
+    const beatClips = audible.filter(
+      ({ clip }) => clip.kind === "generator" && clip.generator?.kind === "beat",
+    );
+    if (beatClips.length === 0) return;
+
     const ctx = this.ensureContext();
     if (!ctx || !this.masterGain || !this.noiseBuffer) return;
 
@@ -564,94 +709,152 @@ export class RealtimeAudioMixer {
     }
     if (sessionId !== this.playSessionId) return;
 
-    const audible = getAudibleClips(project);
     const speechWindows = computeSpeechWindows(project, audible);
     const baseTime = ctx.currentTime + 0.015;
 
-    for (const { clip, track, asset } of audible) {
-      if (clip.kind === "generator" && clip.generator?.kind === "beat") {
-        const dest = createDuckingDestination(
-          ctx,
-          this.masterGain,
-          clip,
-          baseTime,
-          startTimeSec,
-          speechWindows,
-          this.activeNodes,
-        );
-        scheduleBeatGenerator(
-          ctx,
-          dest,
-          this.noiseBuffer,
-          clip,
-          track.volume,
-          baseTime,
-          startTimeSec,
-          this.activeNodes,
-        );
-      } else if (asset) {
-        const url = resolveMediaUrl(asset);
-        if (!url) continue;
-        const cached = this.cache.getCached(url);
-        if (cached) {
-          const dest = createDuckingDestination(
-            ctx,
-            this.masterGain,
-            clip,
-            baseTime,
-            startTimeSec,
-            speechWindows,
-            this.activeNodes,
-          );
-          scheduleAudioBufferClip(
-            ctx,
-            dest,
-            cached,
-            clip,
-            track.volume,
-            baseTime,
-            startTimeSec,
-            this.activeNodes,
-          );
-        } else if (cached === undefined) {
-          // Decode asynchronously; if still playing the same session, schedule right away.
-          const wallStart = performance.now();
-          this.cache
-            .load(url, ctx)
-            .then((decoded) => {
-              if (!decoded || sessionId !== this.playSessionId || !this.ctx || !this.masterGain) {
-                return;
+    for (const { clip, track } of beatClips) {
+      const dest = createDuckingDestination(
+        ctx,
+        this.masterGain,
+        clip,
+        baseTime,
+        startTimeSec,
+        speechWindows,
+        this.activeNodes,
+      );
+      scheduleBeatGenerator(
+        ctx,
+        dest,
+        this.noiseBuffer,
+        clip,
+        track.volume,
+        baseTime,
+        startTimeSec,
+        this.activeNodes,
+      );
+    }
+  }
+
+  /**
+   * Synchronous per-frame sync for streaming `kind === "audio"` clips during
+   * live playback (zero `await`s, drift-guarded, smooth fade & speech ducking).
+   */
+  syncStreamingAudio(
+    project: VideoProject,
+    timeSec: number,
+    playbackRate: number,
+    resolveMediaUrl: MediaUrlResolver,
+    speechWindows: Array<[number, number]>,
+  ): void {
+    const trackMap = new Map<string, Track>();
+    for (const t of project.tracks) trackMap.set(t.id, t);
+
+    const assetMap = new Map<string, MediaAsset>();
+    for (const a of project.assets) assetMap.set(a.id, a);
+
+    const activeAssetIds = new Set<string>();
+    const nowMs = performance.now();
+
+    for (const clip of project.clips) {
+      if (clip.kind !== "audio" || !clip.assetId) continue;
+      if (timeSec < clip.startSec - 1e-6 || timeSec >= clip.startSec + clip.durationSec - 1e-6) {
+        continue;
+      }
+      const track = trackMap.get(clip.trackId);
+      const asset = assetMap.get(clip.assetId);
+      if (!track || !asset) continue;
+      const url = resolveMediaUrl(asset);
+      if (!url) continue;
+
+      const entry = this.getAudioStream(asset.id, url);
+      if (!entry) continue;
+      activeAssetIds.add(asset.id);
+
+      const audio = entry.element;
+      const localTimeSec = Math.max(0, timeSec - clip.startSec);
+      const targetSec = clip.sourceStartSec + localTimeSec * clip.speed;
+      const dur = Number.isFinite(audio.duration) && audio.duration > 0
+        ? audio.duration
+        : targetSec + 1;
+      const clamped = clamp(targetSec, 0, Math.max(0, dur - 0.01));
+
+      const gain = computeRealtimeClipGain(
+        clip,
+        track,
+        timeSec,
+        this.volume,
+        this.muted,
+        speechWindows,
+      );
+      if (gain > 0.001) {
+        audio.muted = false;
+        audio.volume = gain;
+      } else {
+        audio.muted = true;
+      }
+
+      const rate = clamp(clip.speed * playbackRate, 0.25, 4);
+      if (Math.abs(audio.playbackRate - rate) > 0.01) {
+        audio.playbackRate = rate;
+      }
+
+      if (audio.readyState >= 1) {
+        const isCutIn = !entry.wasActive || entry.activeClipId !== clip.id;
+        if (!audio.seeking) {
+          const drift = Math.abs(audio.currentTime - clamped);
+          if (isCutIn) {
+            if (drift > 0.12) {
+              try {
+                audio.currentTime = clamped;
+                entry.lastResyncWallMs = nowMs;
+              } catch {
+                // Ignore seek before metadata ready.
               }
-              const elapsedSec = (performance.now() - wallStart) / 1000;
-              const nowCtx = this.ctx.currentTime + 0.01;
-              const nowTimeline = startTimeSec + elapsedSec;
-              const dest = createDuckingDestination(
-                this.ctx,
-                this.masterGain,
-                clip,
-                nowCtx,
-                nowTimeline,
-                speechWindows,
-                this.activeNodes,
-              );
-              scheduleAudioBufferClip(
-                this.ctx,
-                dest,
-                decoded,
-                clip,
-                track.volume,
-                nowCtx,
-                nowTimeline,
-                this.activeNodes,
-              );
-            })
-            .catch(() => {});
+            }
+            entry.wasActive = true;
+            entry.activeClipId = clip.id;
+          } else if (drift > 0.35 && nowMs - entry.lastResyncWallMs >= 650) {
+            try {
+              audio.currentTime = clamped;
+              entry.lastResyncWallMs = nowMs;
+            } catch {
+              // Ignore seek failure.
+            }
+          }
         }
+      }
+
+      if (audio.paused && !entry.playPending && audio.readyState >= 2) {
+        entry.playPending = true;
+        const epoch = entry.playEpoch;
+        audio.play().then(
+          () => {
+            entry.playPending = false;
+            if (entry.playEpoch !== epoch) {
+              audio.pause();
+              audio.muted = true;
+            }
+          },
+          () => {
+            entry.playPending = false;
+          },
+        );
+      }
+    }
+
+    for (const [assetId, entry] of this.audioStreams) {
+      if (!activeAssetIds.has(assetId)) {
+        entry.playEpoch += 1;
+        entry.playPending = false;
+        if (!entry.element.paused) entry.element.pause();
+        entry.element.muted = true;
+        entry.wasActive = false;
+        entry.activeClipId = null;
       }
     }
   }
 
-  stop(): void {
+  private stopBeatsOnly(): void {
     this.playSessionId += 1;
     for (const node of this.activeNodes) {
       try {
@@ -670,8 +873,26 @@ export class RealtimeAudioMixer {
     this.activeNodes = [];
   }
 
+  stop(): void {
+    this.stopBeatsOnly();
+    for (const entry of this.audioStreams.values()) {
+      entry.playEpoch += 1;
+      entry.playPending = false;
+      if (!entry.element.paused) {
+        entry.element.pause();
+      }
+      entry.element.muted = true;
+      entry.wasActive = false;
+      entry.activeClipId = null;
+    }
+  }
+
   dispose(): void {
     this.stop();
+    for (const entry of this.audioStreams.values()) {
+      this.releaseAudioElement(entry.element);
+    }
+    this.audioStreams.clear();
     this.cache.clear();
     if (this.ctx) {
       this.ctx.close().catch(() => {});

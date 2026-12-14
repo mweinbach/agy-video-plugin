@@ -19,10 +19,15 @@ import {
   detectAudioSilences as detectSilencesFromUrl,
   extractAudioWav16k as extractWav16kFromUrl,
 } from "./audioExtractor.js";
-import { RealtimeAudioMixer } from "./audioMixer.js";
+import {
+  computeRealtimeClipGain,
+  computeSpeechWindows,
+  RealtimeAudioMixer,
+} from "./audioMixer.js";
 import {
   computeAdaptiveRenderScale,
   MediaPool,
+  renderFrameSync,
   renderFrameToCanvas,
 } from "./compositor.js";
 import { detectEngineCapabilities, exportVideoProject } from "./exporter.js";
@@ -54,14 +59,15 @@ export class VideoEngine implements IVideoEngine {
 
   private rafId: number | null = null;
   private lastTickWallMs = 0;
-  private renderInFlight = false;
   private renderSerial = 0;
+  private exactRenderInFlight = false;
+  private exactRenderQueued = false;
   private disposed = false;
   private previewQuality: PreviewQuality = "auto";
   private lastPreviewScale = 1;
-  private isScrubbing = false;
-  private lastSeekWallMs = 0;
-  private scrubSettleTimer: ReturnType<typeof setTimeout> | null = null;
+  private paintedProjectId: string | null = null;
+  private cachedSpeechWindowsProject: VideoProject | null = null;
+  private cachedSpeechWindows: Array<[number, number]> = [];
 
   constructor(resolver?: MediaUrlResolver) {
     this.resolveMediaUrl = resolver ?? (() => null);
@@ -72,7 +78,9 @@ export class VideoEngine implements IVideoEngine {
   }
 
   setProject(project: VideoProject | null): void {
-    const prevProjectId = this.project?.id;
+    const prevProject = this.project;
+    const prevProjectId = prevProject?.id;
+    const prevDuration = this.state.durationSec;
     this.project = project;
 
     const nextDuration = project ? Math.max(0, project.durationSec) : 0;
@@ -80,37 +88,65 @@ export class VideoEngine implements IVideoEngine {
 
     if (prevProjectId !== project?.id) {
       this.pause();
+      this.renderSerial += 1;
       this.state.currentTimeSec = 0;
       this.state.loopRange = null;
-    } else if (nextDuration > 0 && this.state.currentTimeSec > nextDuration) {
-      this.state.currentTimeSec = nextDuration;
+      this.paintedProjectId = null;
+      this.emitState();
+    } else {
+      if (nextDuration > 0 && this.state.currentTimeSec > nextDuration) {
+        this.state.currentTimeSec = nextDuration;
+      }
+      // Only emit state if duration actually changed so live edits don't
+      // cause redundant React churn while playing.
+      if (prevDuration !== nextDuration) {
+        this.emitState();
+      }
     }
 
-    this.emitState();
-
-    if (project && this.canvas && !this.state.isPlaying) {
+    if (
+      project &&
+      this.canvas &&
+      !this.state.isPlaying &&
+      (prevProject !== project || this.paintedProjectId !== project.id)
+    ) {
       void this.renderCurrentFrame(true);
     }
   }
 
   attachCanvas(canvas: HTMLCanvasElement | null): void {
-    this.canvas = canvas;
+    if (this.canvas !== canvas) {
+      this.canvas = canvas;
+      this.paintedProjectId = null;
+    }
     if (canvas && this.project && !this.state.isPlaying) {
       void this.renderCurrentFrame(true);
     }
   }
 
-  /** Optional helper for UI preview toggles (e.g. safe-zones or preview scale). */
+  /** Optional helper for UI preview toggles (e.g. safe-zones or selectedClipId). Never interrupts active playback. */
   setPreviewOptions(options: CompositorFrameOptions): void {
-    this.previewOptions = { ...options };
+    this.previewOptions = { ...this.previewOptions, ...options };
     if (this.project && this.canvas && !this.state.isPlaying) {
       void this.renderCurrentFrame(true);
     }
   }
 
+  /** Alias matching React preview controls (`showSafeZones`, `selectedClipId`). */
+  setFrameOptions(options: CompositorFrameOptions): void {
+    this.setPreviewOptions(options);
+  }
+
   setPreviewQuality(quality: PreviewQuality): void {
     if (this.previewQuality === quality) return;
     this.previewQuality = quality;
+    if (this.project) {
+      this.lastPreviewScale = computeAdaptiveRenderScale(
+        this.project,
+        quality,
+        this.state.isPlaying,
+      );
+    }
     if (this.project && this.canvas && !this.state.isPlaying) {
       void this.renderCurrentFrame(true);
     }
@@ -210,21 +246,32 @@ export class VideoEngine implements IVideoEngine {
     const canvas = targetCanvas ?? this.canvas;
     if (!canvas) return;
     const isAttachedPreview = !targetCanvas || targetCanvas === this.canvas;
-    if (isAttachedPreview && options?.showSafeZones !== undefined) {
-      this.previewOptions = {
-        ...this.previewOptions,
-        showSafeZones: options.showSafeZones,
-      };
+    if (isAttachedPreview) {
+      if (options?.showSafeZones !== undefined) {
+        this.previewOptions = {
+          ...this.previewOptions,
+          showSafeZones: options.showSafeZones,
+        };
+      }
+      if (options?.selectedClipId !== undefined) {
+        this.previewOptions = {
+          ...this.previewOptions,
+          selectedClipId: options.selectedClipId,
+        };
+      }
+      // During live playback, NEVER let an external React renderFrame call run
+      // exactSeek (which pauses `<video>` elements!) or fight the 60fps rAF loop.
+      if (this.state.isPlaying) {
+        this.renderLiveTickSync(project, this.state.currentTimeSec);
+        return;
+      }
     }
-    const isPlaying = Boolean(options?.isPlaying ?? this.previewOptions.isPlaying);
+
+    const isPlaying = Boolean(options?.isPlaying);
     const adaptiveScale =
       options?.renderScale ??
       (isAttachedPreview
-        ? computeAdaptiveRenderScale(
-            project,
-            this.previewQuality,
-            isPlaying || this.isScrubbing,
-          )
+        ? computeAdaptiveRenderScale(project, this.previewQuality, isPlaying)
         : 1);
     if (isAttachedPreview) {
       this.lastPreviewScale = adaptiveScale;
@@ -233,7 +280,45 @@ export class VideoEngine implements IVideoEngine {
       ...this.previewOptions,
       ...options,
       renderScale: adaptiveScale,
+      isPlaying,
     };
+
+    if (isPlaying) {
+      const speechWindows = this.getSpeechWindowsFor(project);
+      const painted = renderFrameSync(
+        project,
+        Math.max(0, timeSec),
+        canvas,
+        this.mediaPool,
+        this.resolveMediaUrl,
+        mergedOptions,
+        {
+          exactSeek: false,
+          playbackRate: this.state.playbackRate,
+          preserveOnTransientBuffer:
+            isAttachedPreview && this.paintedProjectId === project.id,
+          getVideoAudioVolume: (clip, track) =>
+            computeRealtimeClipGain(
+              clip,
+              track,
+              Math.max(0, timeSec),
+              this.state.volume,
+              this.state.muted,
+              speechWindows,
+            ),
+        },
+      );
+      if (painted && isAttachedPreview) {
+        this.paintedProjectId = project.id;
+      }
+      return;
+    }
+
+    const mySerial = isAttachedPreview ? ++this.renderSerial : 0;
+    const shouldAbort = isAttachedPreview
+      ? () => this.disposed || this.state.isPlaying || this.renderSerial !== mySerial
+      : undefined;
+
     await renderFrameToCanvas(
       project,
       Math.max(0, timeSec),
@@ -242,26 +327,14 @@ export class VideoEngine implements IVideoEngine {
       this.resolveMediaUrl,
       mergedOptions,
       {
-        exactSeek: !isPlaying,
-        getFallbackVideoVolume: isPlaying
-          ? (clip, trackVolume) => {
-              if (this.state.muted || clip.muted) return 0;
-              const asset = clip.assetId
-                ? project.assets.find((a) => a.id === clip.assetId)
-                : undefined;
-              const url = asset ? this.resolveMediaUrl(asset) : null;
-              if (url && this.audioMixer.hasDecodedAudio(url)) {
-                return 0; // Already played sample-accurately by WebAudio mixer.
-              }
-              return clamp(
-                clip.volume * trackVolume * this.state.volume,
-                0,
-                1,
-              );
-            }
-          : undefined,
+        exactSeek: true,
+        shouldAbort,
+        seekTimeoutMs: isAttachedPreview ? 650 : 1500,
       },
     );
+    if (isAttachedPreview && !shouldAbort?.()) {
+      this.paintedProjectId = project.id;
+    }
   }
 
   async play(startSec?: number): Promise<void> {
@@ -286,11 +359,23 @@ export class VideoEngine implements IVideoEngine {
       this.state.currentTimeSec = 0;
     }
 
+    // Cancel any existing rAF handle & abort any in-flight paused exact seek.
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    this.renderSerial += 1;
+    this.exactRenderQueued = false;
+    this.mediaPool.resetAutoplayFallback();
+
     this.state.isPlaying = true;
     this.lastTickWallMs = performance.now();
     this.emitState();
 
-    await this.audioMixer.start(
+    // Start live playback synchronously (never block frame 0 on AudioContext.resume()
+    // or full-file audio decoding!).
+    this.renderLiveTickSync(this.project, this.state.currentTimeSec);
+    void this.audioMixer.start(
       this.project,
       this.state.currentTimeSec,
       this.resolveMediaUrl,
@@ -305,15 +390,13 @@ export class VideoEngine implements IVideoEngine {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+    this.renderSerial += 1;
     const wasPlaying = this.state.isPlaying;
     this.state.isPlaying = false;
     this.mediaPool.pauseAllVideos();
     this.audioMixer.stop();
     if (wasPlaying) {
       this.emitState();
-      if (this.project && this.canvas && !this.disposed) {
-        void this.renderCurrentFrame(true);
-      }
     }
   }
 
@@ -328,29 +411,13 @@ export class VideoEngine implements IVideoEngine {
 
     if (this.state.isPlaying) {
       this.lastTickWallMs = performance.now();
-      await this.audioMixer.start(this.project, nextTime, this.resolveMediaUrl);
-      await this.renderCurrentFrame(false);
-    } else {
-      const now = performance.now();
-      const rapidScrub = now - this.lastSeekWallMs < 180;
-      this.lastSeekWallMs = now;
-      this.isScrubbing = rapidScrub;
-
-      if (this.scrubSettleTimer !== null) {
-        clearTimeout(this.scrubSettleTimer);
-        this.scrubSettleTimer = null;
-      }
-      if (rapidScrub) {
-        this.scrubSettleTimer = setTimeout(() => {
-          this.scrubSettleTimer = null;
-          if (!this.disposed && !this.state.isPlaying && this.isScrubbing) {
-            this.isScrubbing = false;
-            void this.renderCurrentFrame(true);
-          }
-        }, 160);
-      }
-
       this.mediaPool.pauseAllVideos();
+      this.audioMixer.stop();
+      this.renderLiveTickSync(this.project, nextTime);
+      void this.audioMixer.start(this.project, nextTime, this.resolveMediaUrl);
+    } else {
+      this.mediaPool.pauseAllVideos();
+      this.audioMixer.stop();
       await this.renderCurrentFrame(true);
     }
   }
@@ -358,6 +425,9 @@ export class VideoEngine implements IVideoEngine {
   setMasterAudio(volume: number, muted: boolean): void {
     this.state.volume = clamp(volume, 0, 1);
     this.state.muted = Boolean(muted);
+    if (!this.state.muted) {
+      this.mediaPool.resetAutoplayFallback();
+    }
     this.audioMixer.setMasterAudio(this.state.volume, this.state.muted);
     this.emitState();
   }
@@ -519,21 +589,84 @@ export class VideoEngine implements IVideoEngine {
 
   dispose(): void {
     this.disposed = true;
-    if (this.scrubSettleTimer !== null) {
-      clearTimeout(this.scrubSettleTimer);
-      this.scrubSettleTimer = null;
-    }
     this.pause();
     this.mediaPool.dispose();
     this.audioMixer.dispose();
     this.listeners.clear();
     this.canvas = null;
     this.project = null;
+    this.paintedProjectId = null;
+  }
+
+  private getSpeechWindowsFor(project: VideoProject): Array<[number, number]> {
+    if (this.cachedSpeechWindowsProject === project) {
+      return this.cachedSpeechWindows;
+    }
+    this.cachedSpeechWindowsProject = project;
+    this.cachedSpeechWindows = computeSpeechWindows(project);
+    return this.cachedSpeechWindows;
+  }
+
+  private renderLiveTickSync(project: VideoProject, timeSec: number): void {
+    const clampedTime = Math.max(0, timeSec);
+    const speechWindows = this.getSpeechWindowsFor(project);
+
+    // Drive streaming audio-only clips synchronously (zero full-file decode stalls).
+    this.audioMixer.syncStreamingAudio(
+      project,
+      clampedTime,
+      this.state.playbackRate,
+      this.resolveMediaUrl,
+      speechWindows,
+    );
+
+    if (!this.canvas) return;
+    const adaptiveScale = computeAdaptiveRenderScale(
+      project,
+      this.previewQuality,
+      true,
+    );
+    this.lastPreviewScale = adaptiveScale;
+
+    const painted = renderFrameSync(
+      project,
+      clampedTime,
+      this.canvas,
+      this.mediaPool,
+      this.resolveMediaUrl,
+      {
+        ...this.previewOptions,
+        renderScale: adaptiveScale,
+        isPlaying: true,
+      },
+      {
+        exactSeek: false,
+        playbackRate: this.state.playbackRate,
+        preserveOnTransientBuffer: this.paintedProjectId === project.id,
+        getVideoAudioVolume: (clip, track) =>
+          computeRealtimeClipGain(
+            clip,
+            track,
+            clampedTime,
+            this.state.volume,
+            this.state.muted,
+            speechWindows,
+          ),
+      },
+    );
+    if (painted) {
+      this.paintedProjectId = project.id;
+    }
   }
 
   private scheduleNextTick(): void {
     if (!this.state.isPlaying || this.disposed) return;
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
     this.rafId = requestAnimationFrame((nowMs) => {
+      this.rafId = null;
       if (!this.state.isPlaying || !this.project || this.disposed) return;
 
       const dtSec = Math.min(0.1, Math.max(0, (nowMs - this.lastTickWallMs) / 1000));
@@ -550,14 +683,11 @@ export class VideoEngine implements IVideoEngine {
       ) {
         const loopIn = clamp(activeLoop.inSec, 0, duration);
         this.state.currentTimeSec = loopIn;
+        this.mediaPool.pauseAllVideos();
+        this.audioMixer.stop();
         this.emitState();
+        this.renderLiveTickSync(this.project, loopIn);
         void this.audioMixer.start(this.project, loopIn, this.resolveMediaUrl);
-        if (!this.renderInFlight) {
-          this.renderInFlight = true;
-          void this.renderCurrentFrame(false).finally(() => {
-            this.renderInFlight = false;
-          });
-        }
         this.scheduleNextTick();
         return;
       }
@@ -571,48 +701,52 @@ export class VideoEngine implements IVideoEngine {
       }
 
       this.state.currentTimeSec = nextTime;
+      this.renderLiveTickSync(this.project, nextTime);
       this.emitState();
-
-      if (!this.renderInFlight) {
-        this.renderInFlight = true;
-        void this.renderCurrentFrame(false).finally(() => {
-          this.renderInFlight = false;
-        });
-      }
-
       this.scheduleNextTick();
     });
   }
 
   private async renderCurrentFrame(exactSeek: boolean): Promise<void> {
     if (!this.project || !this.canvas || this.disposed) return;
-    const serial = ++this.renderSerial;
-    const projectSnap = this.project;
-    const timeSnap = this.state.currentTimeSec;
+    if (!exactSeek) {
+      this.renderLiveTickSync(this.project, this.state.currentTimeSec);
+      return;
+    }
 
-    await this.renderFrame(projectSnap, timeSnap, this.canvas, {
-      ...this.previewOptions,
-      isPlaying: !exactSeek,
-    });
+    // Single-flight coalescing prevents overlapping `seekVideoExact` storms
+    // while scrubbing rapidly when paused, while guaranteeing the final target
+    // timestamp is always rendered crisply.
+    if (this.exactRenderInFlight) {
+      this.exactRenderQueued = true;
+      return;
+    }
 
-    // If a newer seek arrived while we were awaiting a video frame, render latest immediately.
-    if (
-      exactSeek &&
-      serial !== this.renderSerial &&
-      !this.state.isPlaying &&
-      this.project &&
-      this.canvas &&
-      !this.disposed
-    ) {
-      await this.renderFrame(
-        this.project,
-        this.state.currentTimeSec,
-        this.canvas,
-        {
-          ...this.previewOptions,
-          isPlaying: false,
-        },
+    this.exactRenderInFlight = true;
+    try {
+      do {
+        this.exactRenderQueued = false;
+        if (!this.project || !this.canvas || this.disposed || this.state.isPlaying) {
+          break;
+        }
+        await this.renderFrame(
+          this.project,
+          this.state.currentTimeSec,
+          this.canvas,
+          {
+            ...this.previewOptions,
+            isPlaying: false,
+          },
+        );
+      } while (
+        this.exactRenderQueued &&
+        !this.state.isPlaying &&
+        !this.disposed &&
+        Boolean(this.project) &&
+        Boolean(this.canvas)
       );
+    } finally {
+      this.exactRenderInFlight = false;
     }
   }
 

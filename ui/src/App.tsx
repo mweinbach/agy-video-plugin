@@ -517,7 +517,7 @@ export function App() {
 
   const handleAddAssetToTimeline = useCallback(
     async (asset: MediaAsset) => {
-      const startSec = roundSec(engine.playbackState.currentTimeSec);
+      const startSec = roundSec(engine.getCurrentTimeSec());
       const durationSec = roundSec(
         Math.max(0.5, asset.durationSec || (asset.kind === "image" ? 4 : 5)),
       );
@@ -538,12 +538,12 @@ export function App() {
         handleSelectClip(result.createdClipIds[0]);
       }
     },
-    [engine.playbackState.currentTimeSec, bridge, handleSelectClip],
+    [engine.getCurrentTimeSec, bridge, handleSelectClip],
   );
 
   const handleAddCaptionPreset = useCallback(
     async (preset: CaptionStylePreset) => {
-      const startSec = roundSec(engine.playbackState.currentTimeSec);
+      const startSec = roundSec(engine.getCurrentTimeSec());
       const style = CAPTION_PRESETS[preset].style;
       const sampleText =
         preset === "bold-pop"
@@ -574,12 +574,12 @@ export function App() {
         handleSelectClip(result.createdClipIds[0]);
       }
     },
-    [engine.playbackState.currentTimeSec, bridge, handleSelectClip],
+    [engine.getCurrentTimeSec, bridge, handleSelectClip],
   );
 
   const handleAddGenerator = useCallback(
     async (kind: GeneratorKind) => {
-      const startSec = roundSec(engine.playbackState.currentTimeSec);
+      const startSec = roundSec(engine.getCurrentTimeSec());
       const def = buildGeneratorDefaults(kind);
       const overlayTrack =
         kind === "bars"
@@ -608,7 +608,7 @@ export function App() {
       }
     },
     [
-      engine.playbackState.currentTimeSec,
+      engine.getCurrentTimeSec,
       effectiveProject?.tracks,
       bridge,
       handleSelectClip,
@@ -618,7 +618,7 @@ export function App() {
   const handleSplitAtPlayhead = useCallback(async () => {
     if (!effectiveProject) return;
     flushPendingPatch();
-    const t = engine.playbackState.currentTimeSec;
+    const t = engine.getCurrentTimeSec();
     const selected = primarySelectedClipId
       ? effectiveProject.clips.find((c) => c.id === primarySelectedClipId)
       : null;
@@ -644,7 +644,7 @@ export function App() {
   }, [
     effectiveProject,
     flushPendingPatch,
-    engine.playbackState.currentTimeSec,
+    engine.getCurrentTimeSec,
     primarySelectedClipId,
     bridge,
   ]);
@@ -773,15 +773,13 @@ export function App() {
 
   const buildStudioContextText = useCallback((): string => {
     if (!effectiveProject) return "";
-    const tc = formatTimecode(
-      engine.playbackState.currentTimeSec,
-      effectiveProject.fps,
-    );
+    const curSec = engine.getCurrentTimeSec();
+    const tc = formatTimecode(curSec, effectiveProject.fps);
     const lines = [
       `Video Studio Context`,
       `- Project: "${effectiveProject.name}" (projectId: ${effectiveProject.id})`,
       `- Canvas: ${effectiveProject.aspectRatio} (${effectiveProject.width}x${effectiveProject.height} @ ${effectiveProject.fps}fps), Duration: ${effectiveProject.durationSec.toFixed(2)}s`,
-      `- Playhead: ${tc} (${engine.playbackState.currentTimeSec.toFixed(2)}s)`,
+      `- Playhead: ${tc} (${curSec.toFixed(2)}s)`,
       `- Clips: ${effectiveProject.clips.length}, Assets: ${effectiveProject.assets.length}, Markers: ${effectiveProject.markers?.length ?? 0}, Transcripts: ${effectiveProject.transcripts?.length ?? 0}`,
     ];
     if (selectedClip) {
@@ -790,7 +788,7 @@ export function App() {
       );
     }
     return lines.join("\n");
-  }, [effectiveProject, engine.playbackState.currentTimeSec, selectedClip]);
+  }, [effectiveProject, engine.getCurrentTimeSec, selectedClip]);
 
   const handleSendAgentPrompt = useCallback(
     async (prompt: string): Promise<boolean> => {
@@ -804,14 +802,14 @@ export function App() {
   const handleAttachContext = useCallback(async (): Promise<boolean> => {
     if (!effectiveProject) return false;
     const tc = formatTimecode(
-      engine.playbackState.currentTimeSec,
+      engine.getCurrentTimeSec(),
       effectiveProject.fps,
     );
     const label = `Video Studio · ${effectiveProject.name} @ ${tc}`;
     return bridge.attachModelContext(buildStudioContextText(), label);
   }, [
     effectiveProject,
-    engine.playbackState.currentTimeSec,
+    engine.getCurrentTimeSec,
     bridge,
     buildStudioContextText,
   ]);
@@ -866,7 +864,7 @@ export function App() {
 
       if (!meta && !evt.altKey && key === "i" && effectiveProject) {
         evt.preventDefault();
-        const t = roundSec(engine.playbackState.currentTimeSec);
+        const t = roundSec(engine.getCurrentTimeSec());
         const dur = Math.max(effectiveProject.durationSec, t + 1);
         setLoopRangeState((prev) => {
           const outSec = prev && prev.outSec > t + 0.1 ? prev.outSec : roundSec(dur);
@@ -880,7 +878,7 @@ export function App() {
 
       if (!meta && !evt.altKey && key === "o" && effectiveProject) {
         evt.preventDefault();
-        const t = roundSec(engine.playbackState.currentTimeSec);
+        const t = roundSec(engine.getCurrentTimeSec());
         setLoopRangeState((prev) => {
           const inSec = prev && prev.inSec < t - 0.1 ? prev.inSec : 0;
           if (t <= inSec + 0.05) return prev;
@@ -895,7 +893,7 @@ export function App() {
       // Instant Marker drop (`M`)
       if (!meta && !evt.altKey && key === "m" && effectiveProject) {
         evt.preventDefault();
-        const t = roundSec(engine.playbackState.currentTimeSec);
+        const t = roundSec(engine.getCurrentTimeSec());
         handleAddMarker({
           timeSec: t,
           label: `Marker ${(effectiveProject.markers?.length ?? 0) + 1}`,
@@ -914,11 +912,12 @@ export function App() {
 
       if (!meta && key === "l") {
         evt.preventDefault();
-        if (!engine.playbackState.isPlaying) {
+        const live = engine.getPlaybackState();
+        if (!live.isPlaying) {
           engine.setPlaybackRate(1);
           void engine.play();
         } else {
-          const cur = engine.playbackState.playbackRate;
+          const cur = live.playbackRate;
           const next = cur < 1 ? 1 : cur < 2 ? 2 : 4;
           engine.setPlaybackRate(next);
         }
@@ -927,8 +926,9 @@ export function App() {
 
       if (!meta && key === "j") {
         evt.preventDefault();
-        if (engine.playbackState.isPlaying) {
-          const cur = engine.playbackState.playbackRate;
+        const live = engine.getPlaybackState();
+        if (live.isPlaying) {
+          const cur = live.playbackRate;
           if (cur > 0.5) {
             engine.setPlaybackRate(cur > 1 ? 1 : 0.5);
           } else {
@@ -978,7 +978,13 @@ export function App() {
     effectiveProject,
     primarySelectedClipId,
     selectedClipIds,
-    engine,
+    engine.setPlaybackRate,
+    engine.togglePlay,
+    engine.getCurrentTimeSec,
+    engine.getPlaybackState,
+    engine.pause,
+    engine.play,
+    engine.stepFrame,
     handleAddMarker,
     handleSplitAtPlayhead,
     handleDuplicateSelected,
@@ -1120,6 +1126,7 @@ export function App() {
             project={effectiveProject}
             selectedClip={selectedClip}
             playbackState={engine.playbackState}
+            subscribePlayback={engine.subscribePlayback}
             loopRange={loopRange}
             showSafeZones={showSafeZones}
             layoutMode={layoutMode}
@@ -1195,6 +1202,7 @@ export function App() {
       <Timeline
         project={effectiveProject}
         currentTimeSec={engine.playbackState.currentTimeSec}
+        subscribePlayback={engine.subscribePlayback}
         isPlaying={engine.playbackState.isPlaying}
         selectedClipIds={selectedClipIds}
         loopRange={loopRange}

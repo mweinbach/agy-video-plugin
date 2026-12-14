@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Check,
   ChevronLeft,
@@ -62,6 +62,9 @@ export interface PreviewStageProps {
   project: VideoProject | null;
   selectedClip: Clip | null;
   playbackState: EnginePlaybackState;
+  subscribePlayback?: (
+    listener: (state: EnginePlaybackState) => void,
+  ) => () => void;
   loopRange: { inSec: number; outSec: number } | null;
   showSafeZones: boolean;
   layoutMode: "wide" | "medium" | "compact";
@@ -93,6 +96,7 @@ export function PreviewStage({
   project,
   selectedClip,
   playbackState,
+  subscribePlayback,
   loopRange,
   showSafeZones,
   layoutMode,
@@ -110,6 +114,8 @@ export function PreviewStage({
 }: PreviewStageProps) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const frameRef = useRef<HTMLDivElement | null>(null);
+  const timecodeSpanRef = useRef<HTMLSpanElement | null>(null);
+  const liveTimeRef = useRef(playbackState.currentTimeSec);
   const [frameBox, setFrameBox] = useState<{ width: number; height: number }>({
     width: 240,
     height: 426,
@@ -140,10 +146,13 @@ export function PreviewStage({
         h = availH;
         w = h * ratio;
       }
-      setFrameBox({
-        width: Math.max(64, Math.floor(w)),
-        height: Math.max(64, Math.floor(h)),
-      });
+      const nextW = Math.max(64, Math.floor(w));
+      const nextH = Math.max(64, Math.floor(h));
+      setFrameBox((prev) =>
+        prev.width === nextW && prev.height === nextH
+          ? prev
+          : { width: nextW, height: nextH },
+      );
     };
 
     recompute();
@@ -154,6 +163,32 @@ export function PreviewStage({
 
   const fps = project?.fps ?? 30;
   const duration = Math.max(project?.durationSec ?? 0, playbackState.durationSec);
+
+  // Update live timecode at full engine cadence without forcing React re-renders
+  // or letting a throttled React render snap the displayed timecode backwards.
+  useEffect(() => {
+    if (!subscribePlayback) return;
+    return subscribePlayback((state) => {
+      liveTimeRef.current = state.currentTimeSec;
+      if (timecodeSpanRef.current) {
+        timecodeSpanRef.current.textContent = formatTimecode(
+          state.currentTimeSec,
+          fps,
+        );
+      }
+    });
+  }, [subscribePlayback, fps]);
+
+  useLayoutEffect(() => {
+    const sec = playbackState.isPlaying
+      ? liveTimeRef.current
+      : playbackState.currentTimeSec;
+    liveTimeRef.current = sec;
+    if (timecodeSpanRef.current) {
+      timecodeSpanRef.current.textContent = formatTimecode(sec, fps);
+    }
+  }, [playbackState.currentTimeSec, playbackState.isPlaying, fps]);
+
   const showAgentBar =
     hostCapabilities.canSendMessage || hostCapabilities.canUpdateContext;
   const showRateBadge = Math.abs(playbackState.playbackRate - 1) > 0.02;
@@ -186,12 +221,14 @@ export function PreviewStage({
     isClipVisibleAtPlayhead &&
     selectedClip !== null;
 
-  const localTimeSec = selectedClip
-    ? Math.max(0, playbackState.currentTimeSec - selectedClip.startSec)
-    : 0;
-  const liveTransform = selectedClip
-    ? evaluateClipTransformAtTime(selectedClip, localTimeSec)
-    : null;
+  const localTimeSec =
+    renderGizmo && selectedClip
+      ? Math.max(0, playbackState.currentTimeSec - selectedClip.startSec)
+      : 0;
+  const liveTransform =
+    renderGizmo && selectedClip
+      ? evaluateClipTransformAtTime(selectedClip, localTimeSec)
+      : null;
 
   const gizmoGeometry =
     renderGizmo && selectedClip && liveTransform
@@ -387,8 +424,6 @@ export function PreviewStage({
           <canvas
             ref={setCanvasElement}
             className="block h-full w-full"
-            width={aspectW}
-            height={aspectH}
           />
 
           {/* Center Alignment Snap Crosshairs while dragging */}
@@ -682,9 +717,7 @@ export function PreviewStage({
             )}
             aria-label="Timecode"
           >
-            <span className="text-[#f3f5f8]">
-              {formatTimecode(playbackState.currentTimeSec, fps)}
-            </span>
+            <span ref={timecodeSpanRef} className="text-[#f3f5f8]" />
             <span className="font-medium text-[#6e7787]">/</span>
             <span className="font-medium text-[#6e7787]">
               {formatTimecode(duration, fps)}

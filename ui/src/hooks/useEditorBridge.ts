@@ -268,6 +268,30 @@ export function useEditorBridge() {
         ) {
           return prev;
         }
+        // Avoid pointless object identity churn (e.g. from fallback polling)
+        // when the server returned the exact same project snapshot.
+        if (
+          prev &&
+          prev.id === normalized.id &&
+          prev.revision === normalized.revision &&
+          prev.updatedAt === normalized.updatedAt &&
+          prev.assets.length === normalized.assets.length &&
+          prev.clips.length === normalized.clips.length &&
+          prev.exports.length === normalized.exports.length &&
+          prev.transcripts.length === normalized.transcripts.length &&
+          prev.markers.length === normalized.markers.length &&
+          (prev.pendingExport?.id ?? null) ===
+            (normalized.pendingExport?.id ?? null) &&
+          prev.assets.every(
+            (a, idx) =>
+              a.id === normalized.assets[idx]?.id &&
+              a.thumbnailDataUrl === normalized.assets[idx]?.thumbnailDataUrl &&
+              (a.waveform?.length ?? 0) ===
+                (normalized.assets[idx]?.waveform?.length ?? 0),
+          )
+        ) {
+          return prev;
+        }
         return normalized;
       });
       if (

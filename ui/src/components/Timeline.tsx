@@ -1,4 +1,12 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   AudioWaveform,
   BookmarkPlus,
@@ -31,6 +39,7 @@ import type {
   UpdateClipPatch,
   VideoProject,
 } from "../../../shared/types";
+import type { EnginePlaybackState } from "../../../shared/engine";
 import {
   formatDurationShort,
   formatTimecode,
@@ -63,6 +72,9 @@ import { cn } from "@/lib/utils";
 export interface TimelineProps {
   project: VideoProject | null;
   currentTimeSec: number;
+  subscribePlayback?: (
+    listener: (state: EnginePlaybackState) => void,
+  ) => () => void;
   isPlaying: boolean;
   selectedClipIds: string[];
   loopRange: { inSec: number; outSec: number } | null;
@@ -248,6 +260,7 @@ const WaveformCanvas = memo(function WaveformCanvas({
 export function Timeline({
   project,
   currentTimeSec,
+  subscribePlayback,
   isPlaying,
   selectedClipIds,
   loopRange,
@@ -280,12 +293,57 @@ export function Timeline({
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const rulerRef = useRef<HTMLDivElement | null>(null);
+  const playheadCapRef = useRef<HTMLDivElement | null>(null);
+  const playheadNeedleRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<DragState | null>(null);
   dragRef.current = dragState;
   const rafScrollRef = useRef<number | null>(null);
+  const scrubRafRef = useRef<number | null>(null);
+  const pendingScrubSecRef = useRef<number | null>(null);
+  const isScrubbingRulerRef = useRef(false);
+  const liveTimeRef = useRef(currentTimeSec);
 
   const isCompact = layoutMode === "compact";
   const trackHeaderWidth = isCompact ? 96 : 136;
+  const pxPerSecRef = useRef(pxPerSec);
+  pxPerSecRef.current = pxPerSec;
+  const trackHeaderWidthRef = useRef(trackHeaderWidth);
+  trackHeaderWidthRef.current = trackHeaderWidth;
+
+  const applyPlayheadDom = useCallback((sec: number) => {
+    liveTimeRef.current = sec;
+    const x = Math.max(0, sec) * pxPerSecRef.current;
+    if (playheadCapRef.current) {
+      playheadCapRef.current.style.transform = `translate3d(calc(${x}px - 50%), 0, 0)`;
+    }
+    if (playheadNeedleRef.current) {
+      playheadNeedleRef.current.style.transform = `translate3d(${trackHeaderWidthRef.current + x}px, 0, 0)`;
+    }
+  }, []);
+
+  // Glide playhead smoothly at native 60fps without React re-renders.
+  useEffect(() => {
+    if (!subscribePlayback) return;
+    return subscribePlayback((state) => {
+      applyPlayheadDom(state.currentTimeSec);
+    });
+  }, [subscribePlayback, applyPlayheadDom]);
+
+  // Keep playhead aligned on zoom, resize, or paused seeks without letting a
+  // throttled React re-render snap the playhead backwards during playback.
+  useLayoutEffect(() => {
+    const sec = isPlaying ? liveTimeRef.current : currentTimeSec;
+    applyPlayheadDom(sec);
+  }, [currentTimeSec, isPlaying, pxPerSec, trackHeaderWidth, applyPlayheadDom]);
+
+  useEffect(() => {
+    return () => {
+      if (scrubRafRef.current !== null) {
+        cancelAnimationFrame(scrubRafRef.current);
+        scrubRafRef.current = null;
+      }
+    };
+  }, []);
 
   const selectedSet = useMemo(() => new Set(selectedClipIds), [selectedClipIds]);
   const primarySelectedId =
@@ -396,7 +454,6 @@ export function Timeline({
   const timelineDurationSec = Math.max(
     12,
     Math.ceil((project?.durationSec ?? 0) + 4),
-    Math.ceil(currentTimeSec + 2),
   );
   const timelineWidthPx = Math.max(
     600,
@@ -461,29 +518,102 @@ export function Timeline({
     [snapEnabled, pxPerSec],
   );
 
-  const scrubFromClientX = useCallback(
-    (clientX: number) => {
+  const clientXToSec = useCallback(
+    (clientX: number): number | null => {
       const rulerEl = rulerRef.current;
-      if (!rulerEl) return;
+      if (!rulerEl) return null;
       const rect = rulerEl.getBoundingClientRect();
       const x = Math.max(0, clientX - rect.left);
-      onSeek(roundSec(x / pxPerSec));
+      const maxSec = project ? Math.max(0, project.durationSec) : Infinity;
+      const raw = roundSec(x / pxPerSec);
+      return Number.isFinite(maxSec) && maxSec > 0
+        ? Math.min(raw, maxSec)
+        : raw;
     },
-    [pxPerSec, onSeek],
+    [pxPerSec, project],
+  );
+
+  const scheduleScrubSeek = useCallback(
+    (targetSec: number, immediate: boolean) => {
+      applyPlayheadDom(targetSec);
+      if (immediate) {
+        if (scrubRafRef.current !== null) {
+          cancelAnimationFrame(scrubRafRef.current);
+          scrubRafRef.current = null;
+        }
+        pendingScrubSecRef.current = null;
+        onSeek(targetSec);
+        return;
+      }
+      pendingScrubSecRef.current = targetSec;
+      if (scrubRafRef.current === null) {
+        scrubRafRef.current = requestAnimationFrame(() => {
+          scrubRafRef.current = null;
+          const next = pendingScrubSecRef.current;
+          pendingScrubSecRef.current = null;
+          if (next !== null) {
+            onSeek(next);
+          }
+        });
+      }
+    },
+    [applyPlayheadDom, onSeek],
   );
 
   const handleRulerPointerDown = (evt: React.PointerEvent<HTMLDivElement>) => {
     if (evt.button !== 0) return;
     if ((evt.target as HTMLElement).closest("[data-timeline-marker]")) return;
     evt.preventDefault();
-    if (isPlaying) onPause();
-    evt.currentTarget.setPointerCapture(evt.pointerId);
-    scrubFromClientX(evt.clientX);
+    // Always pause before scrubbing so playback clock never fights the scrub.
+    onPause();
+    isScrubbingRulerRef.current = true;
+    try {
+      evt.currentTarget.setPointerCapture(evt.pointerId);
+    } catch {
+      // Synthetic or cancelled pointer event; rely on isScrubbingRulerRef.
+    }
+    const sec = clientXToSec(evt.clientX);
+    if (sec !== null) {
+      scheduleScrubSeek(sec, true);
+    }
   };
 
   const handleRulerPointerMove = (evt: React.PointerEvent<HTMLDivElement>) => {
-    if (!evt.currentTarget.hasPointerCapture(evt.pointerId)) return;
-    scrubFromClientX(evt.clientX);
+    if (!isScrubbingRulerRef.current) return;
+    let captured = false;
+    try {
+      captured = evt.currentTarget.hasPointerCapture(evt.pointerId);
+    } catch {
+      captured = false;
+    }
+    if (!captured && evt.buttons === 0) {
+      isScrubbingRulerRef.current = false;
+      return;
+    }
+    const sec = clientXToSec(evt.clientX);
+    if (sec !== null) {
+      scheduleScrubSeek(sec, false);
+    }
+  };
+
+  const handleRulerPointerUp = (evt: React.PointerEvent<HTMLDivElement>) => {
+    isScrubbingRulerRef.current = false;
+    try {
+      if (evt.currentTarget.hasPointerCapture(evt.pointerId)) {
+        evt.currentTarget.releasePointerCapture(evt.pointerId);
+      }
+    } catch {
+      // Ignore release errors on synthetic or already-cancelled pointers.
+    }
+    if (scrubRafRef.current !== null) {
+      cancelAnimationFrame(scrubRafRef.current);
+      scrubRafRef.current = null;
+    }
+    const finalSec = pendingScrubSecRef.current;
+    pendingScrubSecRef.current = null;
+    if (finalSec !== null) {
+      onSeek(finalSec);
+    }
   };
 
   const startClipDrag = (
@@ -642,7 +772,7 @@ export function Timeline({
   const handleSubmitMarker = (e: React.FormEvent) => {
     e.preventDefault();
     onAddMarker({
-      timeSec: roundSec(currentTimeSec),
+      timeSec: roundSec(liveTimeRef.current),
       label: markerLabel.trim() || `Marker`,
       color: markerColor,
     });
@@ -697,7 +827,6 @@ export function Timeline({
   }, [project?.markers, visibleStartSec, visibleEndSec]);
 
   const fps = project?.fps ?? 30;
-  const playheadX = currentTimeSec * pxPerSec;
 
   return (
     <section
@@ -1039,6 +1168,8 @@ export function Timeline({
             ref={rulerRef}
             onPointerDown={handleRulerPointerDown}
             onPointerMove={handleRulerPointerMove}
+            onPointerUp={handleRulerPointerUp}
+            onPointerCancel={handleRulerPointerUp}
           >
             {/* Active In/Out Loop Range Bar */}
             {loopRange && (
@@ -1086,7 +1217,7 @@ export function Timeline({
                 aria-label={`Marker ${marker.label}`}
                 onClick={(e) => {
                   e.stopPropagation();
-                  if (isPlaying) onPause();
+                  onPause();
                   onSeek(marker.timeSec);
                 }}
                 onContextMenu={(e) => {
@@ -1103,8 +1234,8 @@ export function Timeline({
             ))}
 
             <div
-              className="studio-playhead-cap pointer-events-none absolute top-0 z-[8] h-3.5 w-[11px] -translate-x-1/2 bg-[#22d3ee]"
-              style={{ left: playheadX }}
+              ref={playheadCapRef}
+              className="studio-playhead-cap pointer-events-none absolute top-0 left-0 z-[8] h-3.5 w-[11px] bg-[#22d3ee] will-change-transform"
               aria-hidden="true"
             />
           </div>
@@ -1219,8 +1350,12 @@ export function Timeline({
                     }
                     const rect = evt.currentTarget.getBoundingClientRect();
                     const x = Math.max(0, evt.clientX - rect.left);
-                    if (isPlaying) onPause();
-                    onSeek(roundSec(x / pxPerSec));
+                    onPause();
+                    const target = roundSec(x / pxPerSec);
+                    const maxSec = project ? Math.max(0, project.durationSec) : target;
+                    const clamped = maxSec > 0 ? Math.min(target, maxSec) : target;
+                    applyPlayheadDom(clamped);
+                    onSeek(clamped);
                   }}
                 >
                   {visibleTrackClips.map((clip) => {
@@ -1367,7 +1502,7 @@ export function Timeline({
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   onSelectClip(clip.id);
-                                  if (isPlaying) onPause();
+                                  onPause();
                                   onSeek(roundSec(displayStart + kfSec));
                                 }}
                               />
@@ -1394,8 +1529,8 @@ export function Timeline({
 
           {/* Full-height Playhead Needle */}
           <div
-            className="pointer-events-none absolute top-3 bottom-0 z-[8] w-[1.5px] bg-[#22d3ee] shadow-[0_0_8px_rgba(34,211,238,0.45)]"
-            style={{ left: trackHeaderWidth + playheadX }}
+            ref={playheadNeedleRef}
+            className="pointer-events-none absolute top-3 bottom-0 left-0 z-[8] w-[1.5px] bg-[#22d3ee] shadow-[0_0_8px_rgba(34,211,238,0.45)] will-change-transform"
             aria-hidden="true"
           />
 

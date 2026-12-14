@@ -3,6 +3,7 @@ export {
   DEFAULT_MAX_POOLED_IMAGES,
   DEFAULT_MAX_POOLED_VIDEOS,
   MediaPool,
+  renderFrameSync,
   renderFrameToCanvas,
 } from "./compositor.js";
 export type {
@@ -36,6 +37,8 @@ export type {
 
 export {
   AudioBufferCache,
+  computeRealtimeClipGain,
+  computeSpeechWindows,
   RealtimeAudioMixer,
   renderMixedAudioBuffer,
 } from "./audioMixer.js";

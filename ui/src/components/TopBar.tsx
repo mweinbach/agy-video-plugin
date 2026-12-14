@@ -500,10 +500,10 @@ export function TopBar({
                 >
                   <span>
                     {q === "auto"
-                      ? "Auto (adaptive)"
+                      ? "Auto (Full up to 1080p)"
                       : q === "half"
                         ? "Half (1/2x fast)"
-                        : "Full (1x sharp)"}
+                        : "Full (native res)"}
                   </span>
                 </DropdownMenuItem>
               ))}

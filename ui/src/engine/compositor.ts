@@ -27,6 +27,13 @@ interface CachedVideoEntry {
   url: string;
   element: HTMLVideoElement;
   ready: Promise<boolean>;
+  wasActive: boolean;
+  activeClipId: string | null;
+  lastResyncWallMs: number;
+  lastPrewarmTargetSec: number | null;
+  autoplayMutedFallback: boolean;
+  playPending: boolean;
+  playEpoch: number;
 }
 
 interface CachedImageEntry {
@@ -61,20 +68,25 @@ export const DEFAULT_MAX_POOLED_VIDEOS = 16;
 export const DEFAULT_MAX_POOLED_IMAGES = 64;
 
 /**
- * Computes adaptive preview render scale based on user-selected `PreviewQuality`
- * and whether the timeline is currently in motion (playback or rapid scrubbing).
- * Export always uses explicit `renderScale: 1` and never calls this helper.
+ * Computes preview render scale based on user-selected `PreviewQuality`.
+ * - `"full"`: always `1.0x`.
+ * - `"half"`: always `0.5x`.
+ * - `"auto"`: full crisp `1.0x` for all standard canvases up to `2160px` max edge
+ *   (including 1080×1920, 1920×1080, 1080×1080, 1080×1350, and 1440p) during BOTH
+ *   playback and pause so the canvas never blurs or resizes/flashes on play/pause.
+ *   Only caps huge >2160px (4K+) canvases to a steady 1920px max edge.
+ * Export always passes explicit `renderScale: 1` and never calls this helper.
  */
 export function computeAdaptiveRenderScale(
   project: VideoProject,
   quality: PreviewQuality,
-  isActiveMotion: boolean,
+  _isActiveMotion = false,
 ): number {
   if (quality === "full") return 1;
   if (quality === "half") return 0.5;
-  // "auto": 0.5x during playback/scrubbing for >= 1080p canvases, 1.0x when paused.
-  if (isActiveMotion && Math.max(project.width, project.height) >= 1080) {
-    return 0.5;
+  const maxDim = Math.max(project.width, project.height);
+  if (maxDim > 2160) {
+    return Math.round(Math.min(1, 1920 / maxDim) * 1000) / 1000;
   }
   return 1;
 }
@@ -201,7 +213,18 @@ export class MediaPool {
       video.load();
     });
 
-    const entry: CachedVideoEntry = { url, element: video, ready };
+    const entry: CachedVideoEntry = {
+      url,
+      element: video,
+      ready,
+      wasActive: false,
+      activeClipId: null,
+      lastResyncWallMs: -10000,
+      lastPrewarmTargetSec: null,
+      autoplayMutedFallback: false,
+      playPending: false,
+      playEpoch: 0,
+    };
     this.videos.set(asset.id, entry);
     return entry;
   }
@@ -281,20 +304,93 @@ export class MediaPool {
 
   pauseAllVideos(): void {
     for (const entry of this.videos.values()) {
+      entry.playEpoch += 1;
+      entry.playPending = false;
       if (!entry.element.paused) {
         entry.element.pause();
       }
       entry.element.muted = true;
+      entry.wasActive = false;
+      entry.activeClipId = null;
+    }
+  }
+
+  resetAutoplayFallback(): void {
+    for (const entry of this.videos.values()) {
+      entry.autoplayMutedFallback = false;
     }
   }
 
   pauseInactiveVideos(activeAssetIds: Set<string>): void {
     for (const [assetId, entry] of this.videos) {
       if (!activeAssetIds.has(assetId)) {
+        entry.playEpoch += 1;
+        entry.playPending = false;
         if (!entry.element.paused) {
           entry.element.pause();
         }
         entry.element.muted = true;
+        entry.wasActive = false;
+        entry.activeClipId = null;
+      }
+    }
+  }
+
+  /**
+   * Pre-warms & pre-seeks upcoming `<video>` clips starting within `lookaheadSec`
+   * ahead of the playhead (skipping any asset currently active!) so cuts between
+   * back-to-back video clips render instantaneously with zero black frames.
+   */
+  prewarmUpcomingVideos(
+    project: VideoProject,
+    timeSec: number,
+    activeAssetIds: Set<string>,
+    resolveUrl: MediaUrlResolver,
+    lookaheadSec = 1.5,
+  ): void {
+    const hiddenTracks = new Set<string>();
+    for (const t of project.tracks) {
+      if (t.hidden || t.type === "audio") hiddenTracks.add(t.id);
+    }
+    const assetById = new Map<string, MediaAsset>();
+    for (const a of project.assets) assetById.set(a.id, a);
+
+    const windowEnd = timeSec + lookaheadSec;
+    for (const clip of project.clips) {
+      if (clip.kind !== "video" || !clip.assetId) continue;
+      if (hiddenTracks.has(clip.trackId)) continue;
+      if (activeAssetIds.has(clip.assetId)) continue;
+      if (clip.startSec <= timeSec || clip.startSec > windowEnd) continue;
+
+      const asset = assetById.get(clip.assetId);
+      const url = asset ? resolveUrl(asset) : null;
+      if (!asset || !url) continue;
+
+      const entry = this.getVideo(asset, url);
+      const video = entry.element;
+      if (!video.paused) video.pause();
+      video.muted = true;
+
+      const target = Math.max(0, clip.sourceStartSec);
+      const needsPrewarm =
+        entry.lastPrewarmTargetSec === null ||
+        Math.abs(entry.lastPrewarmTargetSec - target) > 0.05;
+      if (
+        needsPrewarm &&
+        video.readyState >= 1 &&
+        !video.seeking &&
+        Math.abs(video.currentTime - target) > 0.15
+      ) {
+        entry.lastPrewarmTargetSec = target;
+        try {
+          const dur =
+            Number.isFinite(video.duration) && video.duration > 0
+              ? video.duration
+              : target + 1;
+          video.currentTime = clamp(target, 0, Math.max(0, dur - 0.01));
+        } catch {
+          // Ignore seek before metadata ready.
+        }
       }
     }
   }
@@ -362,42 +458,101 @@ async function seekVideoExact(
 }
 
 function syncVideoPlayback(
-  video: HTMLVideoElement,
+  entry: CachedVideoEntry,
+  clipId: string,
   targetSec: number,
-  speed: number,
-  fallbackAudioVolume?: number,
+  effectiveSpeed: number,
+  audioVolume?: number,
 ): void {
-  const duration = Number.isFinite(video.duration) && video.duration > 0
-    ? video.duration
-    : targetSec + 1;
+  const video = entry.element;
+  const duration =
+    Number.isFinite(video.duration) && video.duration > 0
+      ? video.duration
+      : targetSec + 1;
   const clamped = clamp(targetSec, 0, Math.max(0, duration - 0.005));
 
-  const safeSpeed = clamp(speed, 0.25, 4);
+  const safeSpeed = clamp(effectiveSpeed, 0.25, 4);
   if (Math.abs(video.playbackRate - safeSpeed) > 0.01) {
     video.playbackRate = safeSpeed;
   }
 
-  if (fallbackAudioVolume !== undefined && fallbackAudioVolume > 0.001) {
+  if (
+    !entry.autoplayMutedFallback &&
+    audioVolume !== undefined &&
+    audioVolume > 0.001
+  ) {
     video.muted = false;
-    video.volume = clamp(fallbackAudioVolume, 0, 1);
+    video.volume = clamp(audioVolume, 0, 1);
   } else {
     video.muted = true;
   }
 
-  if (Math.abs(video.currentTime - clamped) > 0.28) {
-    try {
-      video.currentTime = clamped;
-    } catch {
-      // Ignore seek before metadata ready.
+  // Never seek while a seek is already in flight, and enforce a cooldown so we
+  // never enter an infinite seek-cancel loop that freezes video playback.
+  // Wait until `readyState >= 1` before marking `wasActive` so initial clip
+  // alignment is never skipped on freshly loaded media.
+  const nowMs = performance.now();
+  if (video.readyState >= 1) {
+    const isCutIn = !entry.wasActive || entry.activeClipId !== clipId;
+    if (!video.seeking) {
+      const drift = Math.abs(video.currentTime - clamped);
+      if (isCutIn) {
+        if (drift > 0.12) {
+          try {
+            video.currentTime = clamped;
+            entry.lastResyncWallMs = nowMs;
+          } catch {
+            // Ignore seek before metadata ready.
+          }
+        }
+        entry.wasActive = true;
+        entry.activeClipId = clipId;
+      } else if (drift > 0.35 && nowMs - entry.lastResyncWallMs >= 650) {
+        try {
+          video.currentTime = clamped;
+          entry.lastResyncWallMs = nowMs;
+        } catch {
+          // Ignore seek failure.
+        }
+      }
     }
   }
 
-  if (video.paused && video.readyState >= 2) {
-    video.play().catch(() => {
-      // Autoplay might require muted state if user gesture hasn't occurred.
-      video.muted = true;
-      video.play().catch(() => {});
-    });
+  entry.lastPrewarmTargetSec = null;
+
+  if (video.paused && !entry.playPending && video.readyState >= 2) {
+    entry.playPending = true;
+    const epoch = entry.playEpoch;
+    video.play().then(
+      () => {
+        entry.playPending = false;
+        if (entry.playEpoch !== epoch) {
+          // Paused or deactivated while play() was resolving — prevent ghost audio.
+          video.pause();
+          video.muted = true;
+        }
+      },
+      () => {
+        entry.playPending = false;
+        if (entry.playEpoch !== epoch) return;
+        // Browser autoplay policy blocked unmuted play — fall back to muted cleanly.
+        entry.autoplayMutedFallback = true;
+        video.muted = true;
+        entry.playPending = true;
+        video.play().then(
+          () => {
+            entry.playPending = false;
+            if (entry.playEpoch !== epoch) {
+              video.pause();
+              video.muted = true;
+            }
+          },
+          () => {
+            entry.playPending = false;
+          },
+        );
+      },
+    );
   }
 }
 
@@ -1408,59 +1563,44 @@ function drawSafeZonesOverlay(
 export interface RenderFrameExtraOptions {
   /** Use exact frame seeking (scrub/export) instead of continuous realtime video sync. */
   exactSeek?: boolean;
-  /** Optional resolver returning fallback <video> audio volume (0..1) if WebAudio hasn't decoded the clip yet. */
+  /** Global playback shuttle rate multiplier (default 1) multiplied with `clip.speed`. */
+  playbackRate?: number;
+  /** Optional resolver returning real-time streaming `<video>` audio volume (0..1) including fade & ducking. */
+  getVideoAudioVolume?: (clip: Clip, track: import("../../../shared/types.js").Track) => number;
+  /** Legacy alias for `getVideoAudioVolume`. */
   getFallbackVideoVolume?: (clip: Clip, trackVolume: number) => number;
+  /** True when the target canvas already holds a valid painted frame for this project (prevents transient black flashes during 1-2 frame video buffering). */
+  preserveOnTransientBuffer?: boolean;
+  /** Optional cancellation probe checked before/after async seeks so a stale paused render never interrupts live playback or overwrites a newer frame. */
+  shouldAbort?: () => boolean;
+  /** Optional exact-seek timeout in ms (defaults to 1500ms for export; preview passes shorter timeout). */
+  seekTimeoutMs?: number;
 }
 
-/**
- * Deterministic Canvas2D compositor used identically for live preview and
- * frame-by-frame export.
- */
-export async function renderFrameToCanvas(
+function paintVisualLayers(
+  ctx: CanvasRenderingContext2D,
   project: VideoProject,
-  timeSec: number,
-  canvas: HTMLCanvasElement,
+  layers: ReturnType<typeof getActiveVisualClipsAtTime>,
+  assetById: Map<string, MediaAsset>,
   mediaPool: MediaPool,
   resolveMediaUrl: MediaUrlResolver,
-  options?: CompositorFrameOptions,
-  extra?: RenderFrameExtraOptions,
-): Promise<void> {
-  const renderScale = clamp(options?.renderScale ?? 1, 0.15, 2);
-  const targetWidth = Math.max(
-    16,
-    Math.round((options?.width ?? project.width) * renderScale),
-  );
-  const targetHeight = Math.max(
-    16,
-    Math.round((options?.height ?? project.height) * renderScale),
-  );
-
-  if (canvas.width !== targetWidth) canvas.width = targetWidth;
-  if (canvas.height !== targetHeight) canvas.height = targetHeight;
-
-  const ctx = canvas.getContext("2d", { alpha: false });
-  if (!ctx) return;
-
+  targetWidth: number,
+  targetHeight: number,
+  scaleFactor: number,
+  useFastChroma: boolean,
+  showSafeZones: boolean,
+): void {
   // Clear canvas with project background.
   ctx.save();
   ctx.filter = "none";
   ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = "source-over";
   ctx.fillStyle = project.backgroundColor || "#09090B";
   ctx.fillRect(0, 0, targetWidth, targetHeight);
   ctx.restore();
 
-  const layers = getActiveVisualClipsAtTime(project, timeSec);
-  const assetById = new Map<string, MediaAsset>();
-  for (const asset of project.assets) {
-    assetById.set(asset.id, asset);
-  }
-
-  const activeVideoAssets = new Set<string>();
-  const exactSeek = extra?.exactSeek ?? !options?.isPlaying;
-  const scaleFactor = Math.min(targetWidth, targetHeight) / 1080;
-
   for (const layer of layers) {
-    const { clip, track, localTimeSec, sourceTimeSec } = layer;
+    const { clip, track, localTimeSec } = layer;
     const animTransform = evaluateClipTransformAtTime(clip, localTimeSec);
     const transition = computeTransitionEffect(
       clip,
@@ -1477,12 +1617,10 @@ export async function renderFrameToCanvas(
 
     ctx.save();
 
-    // Optional blend mode (inside save/restore).
     if (clip.blendMode && clip.blendMode !== "source-over") {
       ctx.globalCompositeOperation = clip.blendMode;
     }
 
-    // Optional wipe clip region in canvas space.
     if (transition.wipeClip) {
       ctx.beginPath();
       ctx.rect(
@@ -1494,12 +1632,9 @@ export async function renderFrameToCanvas(
       ctx.clip();
     }
 
-    // Optional canvas-space split-screen mask (`split-v` / `split-h`).
     applyCanvasSplitMask(ctx, clip.mask, targetWidth, targetHeight);
-
     ctx.globalAlpha = effectiveOpacity;
 
-    // Position relative to canvas center (normalized -1..1).
     const cx =
       targetWidth * 0.5 +
       animTransform.x * (targetWidth * 0.5) +
@@ -1518,24 +1653,11 @@ export async function renderFrameToCanvas(
       ctx.scale(totalScale, totalScale);
     }
 
-    const useFastChroma = Boolean(options?.isPlaying) || renderScale < 0.99;
-
     if (clip.kind === "video") {
       const asset = clip.assetId ? assetById.get(clip.assetId) : undefined;
       const url = asset ? resolveMediaUrl(asset) : null;
       if (asset && url) {
-        activeVideoAssets.add(asset.id);
         const entry = mediaPool.getVideo(asset, url);
-        if (exactSeek) {
-          await entry.ready;
-          await seekVideoExact(entry.element, sourceTimeSec);
-        } else {
-          const fbVol = extra?.getFallbackVideoVolume
-            ? extra.getFallbackVideoVolume(clip, track.muted ? 0 : track.volume)
-            : 0;
-          syncVideoPlayback(entry.element, sourceTimeSec, clip.speed, fbVol);
-        }
-
         const vid = entry.element;
         if (vid.readyState >= 2 && vid.videoWidth > 0 && vid.videoHeight > 0) {
           const { drawW, drawH } = computeFitDimensions(
@@ -1569,9 +1691,6 @@ export async function renderFrameToCanvas(
       const url = asset ? resolveMediaUrl(asset) : null;
       if (asset && url) {
         const entry = mediaPool.getImage(asset, url);
-        if (exactSeek) {
-          await entry.ready;
-        }
         const img = entry.element;
         if (img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
           const { drawW, drawH } = computeFitDimensions(
@@ -1624,7 +1743,6 @@ export async function renderFrameToCanvas(
 
     ctx.restore();
 
-    // Vignette applies in canvas space on non-text visual clips.
     if (clip.kind !== "text" && clip.filter.vignette > 0.005) {
       ctx.save();
       ctx.globalAlpha = effectiveOpacity;
@@ -1632,11 +1750,7 @@ export async function renderFrameToCanvas(
       ctx.restore();
     }
 
-    // Optional fade-to-black dip when configured on main video track.
-    if (
-      transition.fadeToBlackStrength > 0.01 &&
-      track.type === "video"
-    ) {
+    if (transition.fadeToBlackStrength > 0.01 && track.type === "video") {
       ctx.save();
       ctx.fillStyle = `rgba(0, 0, 0, ${clamp(transition.fadeToBlackStrength * 0.85, 0, 0.95).toFixed(3)})`;
       ctx.fillRect(0, 0, targetWidth, targetHeight);
@@ -1644,11 +1758,218 @@ export async function renderFrameToCanvas(
     }
   }
 
-  if (!exactSeek) {
-    mediaPool.pauseInactiveVideos(activeVideoAssets);
-  }
-
-  if (options?.showSafeZones) {
+  if (showSafeZones) {
     drawSafeZonesOverlay(ctx, targetWidth, targetHeight);
   }
+}
+
+/**
+ * Purely synchronous, zero-`await` Canvas2D frame compositor used by the 60fps
+ * real-time playback `requestAnimationFrame` loop. Never blocks on network or
+ * seeks, prevents seek-thrashing, pre-warms upcoming `<video>` clips 1.5s ahead,
+ * and avoids flashing black if a video element is transiently buffering for 1–2 frames.
+ *
+ * Returns `true` if a new frame was painted, or `false` if skipped while preserving
+ * the previous frame during transient video buffering.
+ */
+export function renderFrameSync(
+  project: VideoProject,
+  timeSec: number,
+  canvas: HTMLCanvasElement,
+  mediaPool: MediaPool,
+  resolveMediaUrl: MediaUrlResolver,
+  options?: CompositorFrameOptions,
+  extra?: RenderFrameExtraOptions,
+): boolean {
+  const renderScale = clamp(options?.renderScale ?? 1, 0.15, 2);
+  const targetWidth = Math.max(
+    16,
+    Math.round((options?.width ?? project.width) * renderScale),
+  );
+  const targetHeight = Math.max(
+    16,
+    Math.round((options?.height ?? project.height) * renderScale),
+  );
+
+  const layers = getActiveVisualClipsAtTime(project, timeSec);
+  const assetById = new Map<string, MediaAsset>();
+  for (const asset of project.assets) {
+    assetById.set(asset.id, asset);
+  }
+
+  const activeVideoAssets = new Set<string>();
+  const globalRate = extra?.playbackRate ?? 1;
+  let hasActiveVideo = false;
+  let hasReadyVideo = false;
+  let hasNonVideoBase = false;
+
+  // Synchronize all active streaming `<video>` elements non-blockingly first.
+  for (const layer of layers) {
+    const { clip, track, sourceTimeSec } = layer;
+    if (clip.kind === "video") {
+      const asset = clip.assetId ? assetById.get(clip.assetId) : undefined;
+      const url = asset ? resolveMediaUrl(asset) : null;
+      if (asset && url) {
+        hasActiveVideo = true;
+        activeVideoAssets.add(asset.id);
+        const entry = mediaPool.getVideo(asset, url);
+        const vol = extra?.getVideoAudioVolume
+          ? extra.getVideoAudioVolume(clip, track)
+          : extra?.getFallbackVideoVolume
+            ? extra.getFallbackVideoVolume(clip, track.muted ? 0 : track.volume)
+            : 0;
+        syncVideoPlayback(entry, clip.id, sourceTimeSec, clip.speed * globalRate, vol);
+        if (entry.element.readyState >= 2 && entry.element.videoWidth > 0) {
+          hasReadyVideo = true;
+        }
+      }
+    } else if (clip.kind === "image") {
+      const asset = clip.assetId ? assetById.get(clip.assetId) : undefined;
+      const url = asset ? resolveMediaUrl(asset) : null;
+      if (asset && url) {
+        const entry = mediaPool.getImage(asset, url);
+        if (entry.element.complete && entry.element.naturalWidth > 0) {
+          hasNonVideoBase = true;
+        }
+      }
+    } else if (clip.kind === "generator") {
+      hasNonVideoBase = true;
+    }
+  }
+
+  mediaPool.pauseInactiveVideos(activeVideoAssets);
+  mediaPool.prewarmUpcomingVideos(project, timeSec, activeVideoAssets, resolveMediaUrl, 1.5);
+
+  // If the only visual base layer is a video still decoding its first frame,
+  // hold the previous painted frame rather than flashing black!
+  if (
+    extra?.preserveOnTransientBuffer &&
+    hasActiveVideo &&
+    !hasReadyVideo &&
+    !hasNonVideoBase &&
+    canvas.width === targetWidth &&
+    canvas.height === targetHeight
+  ) {
+    return false;
+  }
+
+  if (canvas.width !== targetWidth) canvas.width = targetWidth;
+  if (canvas.height !== targetHeight) canvas.height = targetHeight;
+
+  const ctx = canvas.getContext("2d", { alpha: false });
+  if (!ctx) return false;
+
+  const scaleFactor = Math.min(targetWidth, targetHeight) / 1080;
+  const useFastChroma = Boolean(options?.isPlaying) || renderScale < 0.99;
+
+  paintVisualLayers(
+    ctx,
+    project,
+    layers,
+    assetById,
+    mediaPool,
+    resolveMediaUrl,
+    targetWidth,
+    targetHeight,
+    scaleFactor,
+    useFastChroma,
+    Boolean(options?.showSafeZones),
+  );
+  return true;
+}
+
+/**
+ * Deterministic Canvas2D compositor used for exact paused seeks, scrubbing,
+ * and frame-by-frame WebCodecs/MediaRecorder export.
+ */
+export async function renderFrameToCanvas(
+  project: VideoProject,
+  timeSec: number,
+  canvas: HTMLCanvasElement,
+  mediaPool: MediaPool,
+  resolveMediaUrl: MediaUrlResolver,
+  options?: CompositorFrameOptions,
+  extra?: RenderFrameExtraOptions,
+): Promise<void> {
+  const exactSeek = extra?.exactSeek ?? !options?.isPlaying;
+  if (!exactSeek) {
+    renderFrameSync(
+      project,
+      timeSec,
+      canvas,
+      mediaPool,
+      resolveMediaUrl,
+      options,
+      extra,
+    );
+    return;
+  }
+
+  const renderScale = clamp(options?.renderScale ?? 1, 0.15, 2);
+  const targetWidth = Math.max(
+    16,
+    Math.round((options?.width ?? project.width) * renderScale),
+  );
+  const targetHeight = Math.max(
+    16,
+    Math.round((options?.height ?? project.height) * renderScale),
+  );
+
+  const layers = getActiveVisualClipsAtTime(project, timeSec);
+  const assetById = new Map<string, MediaAsset>();
+  for (const asset of project.assets) {
+    assetById.set(asset.id, asset);
+  }
+
+  // Wait for exact frame seeks BEFORE resizing/clearing the canvas so the stage
+  // never flashes blank while a video seeks to the requested timestamp.
+  const seekTimeoutMs = extra?.seekTimeoutMs ?? 1500;
+  for (const layer of layers) {
+    if (extra?.shouldAbort?.()) return;
+    const { clip, sourceTimeSec } = layer;
+    if (clip.kind === "video") {
+      const asset = clip.assetId ? assetById.get(clip.assetId) : undefined;
+      const url = asset ? resolveMediaUrl(asset) : null;
+      if (asset && url) {
+        const entry = mediaPool.getVideo(asset, url);
+        await entry.ready;
+        if (extra?.shouldAbort?.()) return;
+        await seekVideoExact(entry.element, sourceTimeSec, seekTimeoutMs);
+        if (extra?.shouldAbort?.()) return;
+      }
+    } else if (clip.kind === "image") {
+      const asset = clip.assetId ? assetById.get(clip.assetId) : undefined;
+      const url = asset ? resolveMediaUrl(asset) : null;
+      if (asset && url) {
+        const entry = mediaPool.getImage(asset, url);
+        await entry.ready;
+        if (extra?.shouldAbort?.()) return;
+      }
+    }
+  }
+
+  if (extra?.shouldAbort?.()) return;
+
+  if (canvas.width !== targetWidth) canvas.width = targetWidth;
+  if (canvas.height !== targetHeight) canvas.height = targetHeight;
+
+  const ctx = canvas.getContext("2d", { alpha: false });
+  if (!ctx) return;
+
+  const scaleFactor = Math.min(targetWidth, targetHeight) / 1080;
+  const useFastChroma = renderScale < 0.99;
+
+  paintVisualLayers(
+    ctx,
+    project,
+    layers,
+    assetById,
+    mediaPool,
+    resolveMediaUrl,
+    targetWidth,
+    targetHeight,
+    scaleFactor,
+    useFastChroma,
+    Boolean(options?.showSafeZones),
+  );
 }
