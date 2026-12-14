@@ -559,6 +559,7 @@ export class RealtimeAudioMixer {
   private noiseBuffer: AudioBuffer | null = null;
   private activeNodes: AudioNode[] = [];
   private audioStreams = new Map<string, CachedAudioStreamEntry>();
+  private audioHost: HTMLDivElement | null = null;
   private volume = 1;
   private muted = false;
   private playSessionId = 0;
@@ -580,6 +581,40 @@ export class RealtimeAudioMixer {
       this.noiseBuffer = createNoiseBuffer(this.ctx);
     }
     return this.ctx;
+  }
+
+  private ensureAudioHost(): HTMLDivElement | null {
+    if (this.audioHost && this.audioHost.isConnected) {
+      return this.audioHost;
+    }
+    if (
+      typeof document === "undefined" ||
+      !document.body ||
+      typeof document.body.appendChild !== "function"
+    ) {
+      return null;
+    }
+    try {
+      const host = document.createElement("div");
+      host.setAttribute?.("data-agy-media-pool", "audio");
+      host.setAttribute?.("aria-hidden", "true");
+      if (host.style) {
+        host.style.position = "fixed";
+        host.style.left = "0px";
+        host.style.bottom = "0px";
+        host.style.width = "1px";
+        host.style.height = "1px";
+        host.style.overflow = "hidden";
+        host.style.opacity = "0.001";
+        host.style.pointerEvents = "none";
+        host.style.zIndex = "-1";
+      }
+      document.body.appendChild(host);
+      this.audioHost = host;
+      return host;
+    } catch {
+      return null;
+    }
   }
 
   private getAudioStream(
@@ -621,6 +656,14 @@ export class RealtimeAudioMixer {
     audio.crossOrigin = "anonymous";
     audio.preload = preloadMode;
     audio.muted = true;
+    const host = this.ensureAudioHost();
+    if (host && typeof host.appendChild === "function") {
+      try {
+        host.appendChild(audio);
+      } catch {
+        // Ignore DOM mount errors in headless/mock environments.
+      }
+    }
     audio.src = url;
     audio.load();
 
@@ -642,6 +685,7 @@ export class RealtimeAudioMixer {
       audio.pause();
       audio.removeAttribute("src");
       audio.load();
+      audio.remove?.();
     } catch {
       // Ignore cleanup errors.
     }
@@ -833,7 +877,14 @@ export class RealtimeAudioMixer {
         }
       }
 
-      if (audio.paused && !entry.playPending && audio.readyState >= 2) {
+      // Trigger `audio.play()` immediately (even while `readyState < 2`) so frame 0
+      // inside a user click/Spacebar gesture unlocks autoplay audio cleanly!
+      if (
+        audio.paused &&
+        !entry.playPending &&
+        !audio.error &&
+        audio.networkState !== 3
+      ) {
         entry.playPending = true;
         const epoch = entry.playEpoch;
         audio.play().then(
@@ -902,6 +953,14 @@ export class RealtimeAudioMixer {
       this.releaseAudioElement(entry.element);
     }
     this.audioStreams.clear();
+    if (this.audioHost) {
+      try {
+        this.audioHost.remove?.();
+      } catch {
+        // Ignore cleanup errors.
+      }
+      this.audioHost = null;
+    }
     this.cache.clear();
     if (this.ctx) {
       this.ctx.close().catch(() => {});

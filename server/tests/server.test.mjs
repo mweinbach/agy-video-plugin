@@ -14,6 +14,7 @@ const ROOT_DIR = path.resolve(import.meta.dirname, "../..");
 let compiledDir;
 let timelineMod;
 let mediaProbeMod;
+let mediaProxyMod;
 let mediaHttpMod;
 let modelManagerMod;
 let transcriptionMod;
@@ -28,6 +29,7 @@ before(async () => {
     entryPoints: {
       timeline: path.join(ROOT_DIR, "shared/timeline.ts"),
       mediaProbe: path.join(ROOT_DIR, "server/src/mediaProbe.ts"),
+      mediaProxy: path.join(ROOT_DIR, "server/src/mediaProxy.ts"),
       mediaHttp: path.join(ROOT_DIR, "server/src/mediaHttp.ts"),
       modelManager: path.join(ROOT_DIR, "server/src/modelManager.ts"),
       transcription: path.join(ROOT_DIR, "server/src/transcription.ts"),
@@ -48,6 +50,7 @@ before(async () => {
   [
     timelineMod,
     mediaProbeMod,
+    mediaProxyMod,
     mediaHttpMod,
     modelManagerMod,
     transcriptionMod,
@@ -56,6 +59,7 @@ before(async () => {
   ] = await Promise.all([
     load("timeline"),
     load("mediaProbe"),
+    load("mediaProxy"),
     load("mediaHttp"),
     load("modelManager"),
     load("transcription"),
@@ -535,6 +539,221 @@ describe("server/src/audioAnalysis pure-Node silence detection", () => {
       });
       assert.equal(fileSilences.length, 1);
       assert.ok(fileSilences[0].durationSec >= 1.4 && fileSilences[0].durationSec <= 1.6);
+
+      // Pure-Node 64-bucket WAV waveform peak extraction
+      const peaks = await audioAnalysisMod.extractWavWaveformPeaks(wavPath, 64);
+      assert.ok(Array.isArray(peaks) && peaks.length === 64);
+      assert.ok(peaks[4] >= 0.9, `Expected strong peak in tone section, got ${peaks[4]}`);
+      assert.equal(peaks[28], 0, `Expected silent bucket in dead-air section, got ${peaks[28]}`);
+      assert.ok(peaks[56] >= 0.9, `Expected strong peak in second tone section, got ${peaks[56]}`);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("server/src/mediaProxy container compatibility inspection & proxy manager", () => {
+  function makeIsoBox(type, payload) {
+    const out = Buffer.alloc(8 + payload.length);
+    out.writeUInt32BE(out.length, 0);
+    out.write(type, 4, "ascii");
+    payload.copy(out, 8);
+    return out;
+  }
+
+  function makeTrackBox(handler4cc, codec4cc) {
+    const hdlrPayload = Buffer.alloc(24);
+    hdlrPayload.write(handler4cc, 8, "ascii");
+    const sampleEntry = Buffer.alloc(16);
+    sampleEntry.writeUInt32BE(16, 0);
+    sampleEntry.write(codec4cc, 4, "ascii");
+    const stsdPayload = Buffer.concat([
+      Buffer.from([0, 0, 0, 0, 0, 0, 0, 1]),
+      sampleEntry,
+    ]);
+    const stbl = makeIsoBox("stbl", makeIsoBox("stsd", stsdPayload));
+    const minf = makeIsoBox("minf", stbl);
+    const mdia = makeIsoBox("mdia", Buffer.concat([makeIsoBox("hdlr", hdlrPayload), minf]));
+    return makeIsoBox("trak", mdia);
+  }
+
+  it("detects .mov, apple_apac, mebx, hvc1, and moov-after-mdat vs clean faststart MP4", () => {
+    const ftypMp4 = makeIsoBox("ftyp", Buffer.from("isom\x00\x00\x02\x00isomavc1", "latin1"));
+    const ftypQt = makeIsoBox("ftyp", Buffer.from("qt  \x20\x05\x03\x00qt  ", "latin1"));
+    const mdat = makeIsoBox("mdat", Buffer.alloc(32));
+
+    // Clean faststart H.264 + Opus MP4 -> needsProxy: false
+    const cleanMoov = makeIsoBox(
+      "moov",
+      Buffer.concat([makeTrackBox("vide", "avc1"), makeTrackBox("soun", "Opus")]),
+    );
+    const cleanSummary = mediaProxyMod.inspectIsoBmffBuffer(
+      Buffer.concat([ftypMp4, cleanMoov, mdat]),
+    );
+    const cleanEval = mediaProxyMod.needsCompatibilityProxy({
+      ...cleanSummary,
+      isQuickTime: cleanSummary.isQuickTimeBrand,
+    });
+    assert.equal(cleanEval.needsProxy, false);
+    assert.equal(cleanSummary.videoCodec, "avc1");
+    assert.equal(cleanSummary.preferredAudioStreamIndex, 0);
+
+    // iPhone .MOV with apac before mp4a + mebx -> needsProxy: true, prefers mp4a (index 1)
+    const iphoneMoov = makeIsoBox(
+      "moov",
+      Buffer.concat([
+        makeTrackBox("soun", "apac"),
+        makeTrackBox("soun", "mp4a"),
+        makeTrackBox("vide", "avc1"),
+        makeTrackBox("meta", "mebx"),
+      ]),
+    );
+    const iphoneSummary = mediaProxyMod.inspectIsoBmffBuffer(
+      Buffer.concat([ftypQt, iphoneMoov, mdat]),
+    );
+    const iphoneEval = mediaProxyMod.needsCompatibilityProxy({
+      ...iphoneSummary,
+      isQuickTime: true,
+    });
+    assert.equal(iphoneEval.needsProxy, true);
+    assert.ok(iphoneEval.reasons.includes("quicktime-container"));
+    assert.ok(iphoneEval.reasons.includes("apple-apac-audio"));
+    assert.ok(iphoneEval.reasons.includes("mebx-metadata"));
+    assert.equal(iphoneSummary.preferredAudioStreamIndex, 1);
+
+    // HEVC (hvc1) MP4 -> needsProxy: true
+    const hevcMoov = makeIsoBox(
+      "moov",
+      Buffer.concat([makeTrackBox("vide", "hvc1"), makeTrackBox("soun", "mp4a")]),
+    );
+    const hevcSummary = mediaProxyMod.inspectIsoBmffBuffer(
+      Buffer.concat([ftypMp4, hevcMoov, mdat]),
+    );
+    const hevcEval = mediaProxyMod.needsCompatibilityProxy({
+      ...hevcSummary,
+      isQuickTime: false,
+    });
+    assert.equal(hevcEval.needsProxy, true);
+    assert.ok(hevcEval.reasons.includes("hevc-video"));
+
+    // Non-faststart moov-after-mdat MP4 -> needsProxy: true
+    const nonFaststartSummary = mediaProxyMod.inspectIsoBmffBuffer(
+      Buffer.concat([ftypMp4, mdat, cleanMoov]),
+    );
+    const nonFaststartEval = mediaProxyMod.needsCompatibilityProxy({
+      ...nonFaststartSummary,
+      isQuickTime: false,
+    });
+    assert.equal(nonFaststartEval.needsProxy, true);
+    assert.ok(nonFaststartEval.reasons.includes("moov-after-mdat"));
+  });
+
+  it("handles MediaProxyManager disk caching, concurrent deduplication, and bare fallback", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-proxy-"));
+    try {
+      const ftypQt = makeIsoBox("ftyp", Buffer.from("qt  \x20\x05\x03\x00qt  ", "latin1"));
+      const moov = makeIsoBox(
+        "moov",
+        Buffer.concat([
+          makeTrackBox("soun", "mp4a"),
+          makeTrackBox("soun", "apac"),
+          makeTrackBox("vide", "avc1"),
+          makeTrackBox("meta", "mebx"),
+        ]),
+      );
+      const mdat = makeIsoBox("mdat", Buffer.alloc(64));
+      const movPath = path.join(tmpDir, "IMG_TEST.MOV");
+      await fs.writeFile(movPath, Buffer.concat([ftypQt, moov, mdat]));
+      const movStat = await fs.stat(movPath);
+
+      const proxiesDir = path.join(tmpDir, "proxies");
+
+      // 1) Bare fallback (no ffmpeg, no Swift): serves original file with video/mp4 Content-Type for H.264 .MOV
+      const bareMgr = new mediaProxyMod.MediaProxyManager(() => proxiesDir, {
+        ffmpegAvailable: false,
+        enableSwiftFallback: false,
+      });
+      const fallback = await bareMgr.resolveForBrowser({
+        projectId: "proj-1",
+        assetId: "asset-1",
+        filePath: movPath,
+        mimeType: "video/quicktime",
+        fileName: "IMG_TEST.MOV",
+      });
+      assert.equal(fallback.proxied, false);
+      assert.equal(fallback.filePath, movPath);
+      assert.equal(fallback.mimeType, "video/mp4");
+
+      // 2) Disk cache hit returns cached .mp4 immediately without spawning anything
+      await fs.mkdir(proxiesDir, { recursive: true });
+      const expectedCache = path.join(
+        proxiesDir,
+        `asset-1-${Math.trunc(movStat.mtimeMs)}-${movStat.size}.mp4`,
+      );
+      await fs.writeFile(expectedCache, Buffer.from("cached-mp4-data"));
+      const cached = await bareMgr.resolveForBrowser({
+        projectId: "proj-1",
+        assetId: "asset-1",
+        filePath: movPath,
+        mimeType: "video/quicktime",
+        fileName: "IMG_TEST.MOV",
+      });
+      assert.equal(cached.proxied, true);
+      assert.equal(cached.filePath, expectedCache);
+      assert.equal(cached.mimeType, "video/mp4");
+      assert.equal(cached.fileName, "IMG_TEST.mp4");
+
+      // 3) Concurrent in-flight deduplication (POSIX fake ffmpeg script counts invocations)
+      if (process.platform !== "win32") {
+        const countFile = path.join(tmpDir, "spawn-count.txt");
+        const fakeFfmpeg = path.join(tmpDir, "fake-ffmpeg.mjs");
+        await fs.writeFile(
+          fakeFfmpeg,
+          `#!${process.execPath}
+import fs from "node:fs";
+const outPath = process.argv[process.argv.length - 1];
+fs.appendFileSync(${JSON.stringify(countFile)}, "1\\n");
+await new Promise((r) => setTimeout(r, 80));
+fs.writeFileSync(outPath, "proxied-opus-mp4");
+`,
+        );
+        await fs.chmod(fakeFfmpeg, 0o755);
+
+        const dedupeProxiesDir = path.join(tmpDir, "proxies-dedupe");
+        const dedupeMgr = new mediaProxyMod.MediaProxyManager(
+          () => dedupeProxiesDir,
+          { ffmpegAvailable: true, ffmpegBin: fakeFfmpeg, enableSwiftFallback: false },
+        );
+
+        const [r1, r2, r3] = await Promise.all([
+          dedupeMgr.resolveForBrowser({
+            projectId: "proj-2",
+            assetId: "asset-dedupe",
+            filePath: movPath,
+            mimeType: "video/quicktime",
+            fileName: "IMG_TEST.MOV",
+          }),
+          dedupeMgr.resolveForBrowser({
+            projectId: "proj-2",
+            assetId: "asset-dedupe",
+            filePath: movPath,
+            mimeType: "video/quicktime",
+            fileName: "IMG_TEST.MOV",
+          }),
+          dedupeMgr.resolveForBrowser({
+            projectId: "proj-2",
+            assetId: "asset-dedupe",
+            filePath: movPath,
+            mimeType: "video/quicktime",
+            fileName: "IMG_TEST.MOV",
+          }),
+        ]);
+        assert.equal(r1.proxied, true);
+        assert.equal(r1.filePath, r2.filePath);
+        assert.equal(r2.filePath, r3.filePath);
+        const spawns = (await fs.readFile(countFile, "utf8")).trim().split("\n");
+        assert.equal(spawns.length, 1, `Expected exactly 1 ffmpeg build, got ${spawns.length}`);
+      }
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
@@ -823,21 +1042,25 @@ describe("server/src/mediaHttp auth, 206 Range, SSE, transcribe & bundle endpoin
     });
 
     try {
-      // OPTIONS CORS includes X-Transcribe-Meta
+      // OPTIONS CORS includes X-Transcribe-Meta + Private Network Access & CORP headers
       const optRes = await fetch(`${srv.origin}/transcribe/p1`, { method: "OPTIONS" });
       assert.equal(optRes.status, 204);
       assert.match(optRes.headers.get("access-control-allow-headers") || "", /X-Transcribe-Meta/);
+      assert.equal(optRes.headers.get("access-control-allow-private-network"), "true");
+      assert.equal(optRes.headers.get("cross-origin-resource-policy"), "cross-origin");
 
       // 401 without token
       const unauth = await fetch(`${srv.origin}/health`);
       assert.equal(unauth.status, 401);
 
-      // 206 byte range
+      // 206 byte range includes PNA & CORP headers
       const r206 = await fetch(`${srv.origin}/media/p1/a1?token=${srv.token}`, {
         headers: { Range: "bytes=0-9" },
       });
       assert.equal(r206.status, 206);
       assert.equal(r206.headers.get("content-range"), "bytes 0-9/20");
+      assert.equal(r206.headers.get("access-control-allow-private-network"), "true");
+      assert.equal(r206.headers.get("cross-origin-resource-policy"), "cross-origin");
       assert.equal(await r206.text(), "0123456789");
 
       // POST /transcribe/:projectId
@@ -872,9 +1095,11 @@ describe("server/src/mediaHttp auth, 206 Range, SSE, transcribe & bundle endpoin
       const bundleJson = await bundleRes.json();
       assert.equal(bundleJson.bundleVersion, 2);
 
-      // SSE broadcast
+      // SSE broadcast + PNA/CORP headers
       const sseFrame = await new Promise((resolve, reject) => {
         const req = http.get(`${srv.origin}/events?token=${srv.token}`, (res) => {
+          assert.equal(res.headers["access-control-allow-private-network"], "true");
+          assert.equal(res.headers["cross-origin-resource-policy"], "cross-origin");
           res.setEncoding("utf8");
           let buf = "";
           let sent = false;

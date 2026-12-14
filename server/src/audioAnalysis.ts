@@ -1,9 +1,11 @@
 import { spawn } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { roundSec } from "../../shared/timeline.js";
 import type { SilenceRange } from "../../shared/types.js";
+
+const MAX_WAV_WAVEFORM_BYTES = 64 * 1024 * 1024; // 64 MiB safety cap for in-memory PCM peak extraction.
 
 export interface SilenceDetectionOptions {
   /** Energy threshold in dBFS below which audio is considered silent (default -34 dB). */
@@ -181,6 +183,64 @@ export function decodeWavPcmToMonoFloat32(buf: Buffer): {
   }
 
   return { samples, sampleRate };
+}
+
+/**
+ * Computes normalized peak waveform buckets in `[0, 1]` from mono PCM samples.
+ */
+export function computeWaveformPeaksFromPcm(
+  samples: Float32Array,
+  bucketCount = 64,
+): number[] {
+  const count = Math.max(8, Math.min(256, Math.round(bucketCount)));
+  if (!samples.length) {
+    return new Array(count).fill(0);
+  }
+  const raw = new Float32Array(count);
+  const step = samples.length / count;
+  let maxPeak = 0;
+
+  for (let b = 0; b < count; b += 1) {
+    const start = Math.floor(b * step);
+    const end = Math.min(samples.length, Math.max(start + 1, Math.floor((b + 1) * step)));
+    const stride = Math.max(1, Math.floor((end - start) / 512));
+    let peak = 0;
+    for (let i = start; i < end; i += stride) {
+      const amp = Math.abs(samples[i]);
+      if (amp > peak) peak = amp;
+    }
+    raw[b] = peak;
+    if (peak > maxPeak) maxPeak = peak;
+  }
+
+  const norm = maxPeak > 1e-4 ? 1 / maxPeak : 1;
+  const peaks: number[] = new Array(count);
+  for (let b = 0; b < count; b += 1) {
+    peaks[b] = Math.round(Math.min(1, raw[b] * norm) * 1000) / 1000;
+  }
+  return peaks;
+}
+
+/**
+ * Pure-Node WAV waveform peak extractor capped at `64 MiB` so large WAV tracks
+ * render crisp timeline waveforms immediately without browser full-file decoding.
+ */
+export async function extractWavWaveformPeaks(
+  filePath: string,
+  bucketCount = 64,
+): Promise<number[] | undefined> {
+  try {
+    const fileStat = await stat(filePath);
+    if (!fileStat.isFile() || fileStat.size < 44 || fileStat.size > MAX_WAV_WAVEFORM_BYTES) {
+      return undefined;
+    }
+    const buf = await readFile(filePath);
+    if (!isWavBuffer(buf)) return undefined;
+    const decoded = decodeWavPcmToMonoFloat32(buf);
+    return computeWaveformPeaksFromPcm(decoded.samples, bucketCount);
+  } catch {
+    return undefined;
+  }
 }
 
 function isWavBuffer(buf: Buffer): boolean {

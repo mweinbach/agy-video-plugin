@@ -101,6 +101,8 @@ const CORS_HEADERS: Readonly<Record<string, string>> = {
     "Content-Type, Range, X-Plugin-Token, X-File-Name, X-Project-Id, X-Export-Meta, X-Transcribe-Meta",
   "Access-Control-Expose-Headers":
     "Content-Length, Content-Range, Accept-Ranges, Content-Type, Content-Disposition",
+  "Access-Control-Allow-Private-Network": "true",
+  "Cross-Origin-Resource-Policy": "cross-origin",
 };
 
 class HttpError extends Error {
@@ -788,7 +790,7 @@ export async function startMediaHttpServer(
       res.on("error", cleanupClient);
       req.on("aborted", cleanupClient);
 
-      writeSseFrame(res, ": connected\n\n");
+      writeSseFrame(res, "retry: 2000\n: connected\n\n");
       return;
     }
 

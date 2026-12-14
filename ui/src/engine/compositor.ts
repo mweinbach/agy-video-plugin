@@ -30,6 +30,9 @@ interface CachedVideoEntry {
   cancelReadyTimer: () => void;
   readyWatchers: Set<() => void>;
   detachReadyWatchers: (() => void) | null;
+  lastGoodFrame: HTMLCanvasElement | null;
+  lastGoodFrameTimeSec: number | null;
+  lastNudgedKey: string | null;
   wasActive: boolean;
   activeClipId: string | null;
   lastResyncWallMs: number;
@@ -107,15 +110,226 @@ export interface MediaPoolOptions {
  * exhaustion on large projects and keeps the canvas untainted so WebCodecs
  * `VideoFrame(canvas)` and `captureStream()` always succeed.
  */
+// Reusable 4x4 probe canvas used ONLY during paused preview renders to detect
+// macOS Electron VideoToolbox GPU surface eviction (where `drawImage(pausedVideo)`
+// paints all-black/transparent despite `readyState >= 2`). Never called in 60fps playback.
+let videoProbeCanvas: HTMLCanvasElement | null = null;
+let videoProbeCtx: CanvasRenderingContext2D | null = null;
+
+function probeVideoFrameHasContent(video: HTMLVideoElement): boolean {
+  if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+    return false;
+  }
+  if (typeof document === "undefined") return true;
+  try {
+    if (!videoProbeCanvas) {
+      const c = document.createElement("canvas");
+      c.width = 4;
+      c.height = 4;
+      videoProbeCanvas = c;
+      videoProbeCtx = c.getContext("2d", { willReadFrequently: true });
+    }
+    if (
+      !videoProbeCtx ||
+      typeof videoProbeCtx.drawImage !== "function" ||
+      typeof videoProbeCtx.getImageData !== "function"
+    ) {
+      return true;
+    }
+    videoProbeCtx.clearRect(0, 0, 4, 4);
+    videoProbeCtx.drawImage(video, 0, 0, 4, 4);
+    const data = videoProbeCtx.getImageData(0, 0, 4, 4).data;
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i + 3] > 0 && (data[i] > 2 || data[i + 1] > 2 || data[i + 2] > 2)) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function captureVideoSnapshot(
+  entry: CachedVideoEntry,
+  maxDim = 1080,
+): boolean {
+  const vid = entry.element;
+  if (
+    typeof document === "undefined" ||
+    vid.readyState < 2 ||
+    vid.videoWidth === 0 ||
+    vid.videoHeight === 0 ||
+    vid.seeking
+  ) {
+    return false;
+  }
+  try {
+    const ratio = Math.min(1, maxDim / Math.max(vid.videoWidth, vid.videoHeight));
+    const w = Math.max(2, Math.round(vid.videoWidth * ratio));
+    const h = Math.max(2, Math.round(vid.videoHeight * ratio));
+    let snap = entry.lastGoodFrame;
+    if (!snap) {
+      snap = document.createElement("canvas");
+      entry.lastGoodFrame = snap;
+    }
+    if (snap.width !== w) snap.width = w;
+    if (snap.height !== h) snap.height = h;
+    const ctx = snap.getContext("2d");
+    if (!ctx || typeof ctx.drawImage !== "function") return false;
+    ctx.drawImage(vid, 0, 0, w, h);
+    entry.lastGoodFrameTimeSec = Number.isFinite(vid.currentTime)
+      ? vid.currentTime
+      : null;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * One-shot silent muted decode nudge (`play -> wait 1 frame -> captureSnapshot -> pause`)
+ * for paused videos in Electron/macOS VideoToolbox when a freshly mounted or freshly
+ * seeked paused `<video>` stalls at `readyState < 2` or returns a blank GPU surface.
+ */
+async function nudgePausedVideoDecode(
+  entry: CachedVideoEntry,
+  targetSec: number,
+  shouldAbort?: () => boolean,
+): Promise<boolean> {
+  if (shouldAbort?.()) return false;
+  const video = entry.element;
+  const key = `${Math.round(targetSec * 10) / 10}`;
+  if (entry.lastNudgedKey === key) return false;
+  entry.lastNudgedKey = key;
+
+  if (video.preload !== "auto") {
+    video.preload = "auto";
+  }
+
+  const prevMuted = video.muted;
+  video.muted = true;
+  const epochBefore = entry.playEpoch;
+
+  try {
+    const playPromise = video.play();
+    if (playPromise && typeof playPromise.then === "function") {
+      await Promise.race([
+        playPromise.catch(() => {}),
+        new Promise<void>((resolve) => setTimeout(resolve, 140)),
+      ]);
+    }
+  } catch {
+    video.muted = prevMuted;
+    return false;
+  }
+
+  if (shouldAbort?.() || entry.playEpoch !== epochBefore) {
+    // User started real playback or aborted during nudge — do NOT pause!
+    return false;
+  }
+
+  // Wait for 1 decoded video frame (via requestVideoFrameCallback if available, else short settle).
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      video.removeEventListener("loadeddata", onData);
+      video.removeEventListener("canplay", onData);
+      resolve();
+    };
+    const onData = () => {
+      if (video.readyState >= 2 && video.videoWidth > 0) done();
+    };
+    const timer = setTimeout(done, 110);
+    const rvfc = (
+      video as HTMLVideoElement & {
+        requestVideoFrameCallback?: (cb: () => void) => number;
+      }
+    ).requestVideoFrameCallback;
+    if (typeof rvfc === "function") {
+      try {
+        rvfc.call(video, done);
+      } catch {
+        // Fallback to timer/events.
+      }
+    }
+    video.addEventListener("loadeddata", onData);
+    video.addEventListener("canplay", onData);
+  });
+
+  if (shouldAbort?.() || entry.playEpoch !== epochBefore) {
+    return false;
+  }
+
+  const captured =
+    video.readyState >= 2 &&
+    video.videoWidth > 0 &&
+    !video.seeking &&
+    probeVideoFrameHasContent(video)
+      ? captureVideoSnapshot(entry)
+      : false;
+
+  entry.playEpoch += 1;
+  entry.playPending = false;
+  if (!video.paused) {
+    video.pause();
+  }
+  video.muted = true;
+  return captured;
+}
+
 export class MediaPool {
   private videos = new Map<string, CachedVideoEntry>();
   private images = new Map<string, CachedImageEntry>();
+  private videoHost: HTMLDivElement | null = null;
   private readonly maxVideos: number;
   private readonly maxImages: number;
 
   constructor(options?: MediaPoolOptions) {
     this.maxVideos = Math.max(2, options?.maxVideos ?? DEFAULT_MAX_POOLED_VIDEOS);
     this.maxImages = Math.max(4, options?.maxImages ?? DEFAULT_MAX_POOLED_IMAGES);
+  }
+
+  /**
+   * Lazily attaches a tiny viewport-visible hidden DOM container to `document.body`
+   * so Electron/macOS `VideoToolbox` never classifies pooled `<video>` elements as
+   * detached/offscreen background media and evicts their paused GPU frames.
+   */
+  private ensureVideoHost(): HTMLDivElement | null {
+    if (this.videoHost && this.videoHost.isConnected) {
+      return this.videoHost;
+    }
+    if (
+      typeof document === "undefined" ||
+      !document.body ||
+      typeof document.body.appendChild !== "function"
+    ) {
+      return null;
+    }
+    try {
+      const host = document.createElement("div");
+      host.setAttribute?.("data-agy-media-pool", "video");
+      host.setAttribute?.("aria-hidden", "true");
+      if (host.style) {
+        host.style.position = "fixed";
+        host.style.left = "0px";
+        host.style.bottom = "0px";
+        host.style.width = "2px";
+        host.style.height = "2px";
+        host.style.overflow = "hidden";
+        host.style.opacity = "0.001";
+        host.style.pointerEvents = "none";
+        host.style.zIndex = "-1";
+      }
+      document.body.appendChild(host);
+      this.videoHost = host;
+      return host;
+    } catch {
+      return null;
+    }
   }
 
   getStats(): { pooledVideos: number; pooledImages: number } {
@@ -207,6 +421,19 @@ export class MediaPool {
     video.playsInline = true;
     video.preload = preloadMode;
     video.disableRemotePlayback = true;
+    if (video.style) {
+      video.style.width = "2px";
+      video.style.height = "2px";
+      video.style.display = "block";
+    }
+    const host = this.ensureVideoHost();
+    if (host && typeof host.appendChild === "function") {
+      try {
+        host.appendChild(video);
+      } catch {
+        // Ignore DOM mount errors in headless/mock environments.
+      }
+    }
 
     let cancelReadyTimer = () => {};
     const ready = new Promise<boolean>((resolve) => {
@@ -245,6 +472,9 @@ export class MediaPool {
       cancelReadyTimer,
       readyWatchers: new Set(),
       detachReadyWatchers: null,
+      lastGoodFrame: null,
+      lastGoodFrameTimeSec: null,
+      lastNudgedKey: null,
       wasActive: false,
       activeClipId: null,
       lastResyncWallMs: -10000,
@@ -406,6 +636,16 @@ export class MediaPool {
 
   pauseAllVideos(): void {
     for (const entry of this.videos.values()) {
+      // Snapshot the live GPU frame BEFORE pausing so macOS Electron VideoToolbox
+      // frame eviction on pause can NEVER leave a paused canvas black!
+      if (
+        entry.element.readyState >= 2 &&
+        entry.element.videoWidth > 0 &&
+        !entry.element.seeking &&
+        (!entry.element.paused || probeVideoFrameHasContent(entry.element))
+      ) {
+        captureVideoSnapshot(entry);
+      }
       entry.playEpoch += 1;
       entry.playPending = false;
       if (!entry.element.paused) {
@@ -517,12 +757,22 @@ export class MediaPool {
     }
     this.videos.clear();
     this.images.clear();
+    if (this.videoHost) {
+      try {
+        this.videoHost.remove?.();
+      } catch {
+        // Ignore cleanup errors.
+      }
+      this.videoHost = null;
+    }
   }
 
   private releaseVideoEntry(entry: CachedVideoEntry): void {
     entry.cancelReadyTimer();
     entry.detachReadyWatchers?.();
     entry.readyWatchers.clear();
+    entry.lastGoodFrame = null;
+    entry.lastGoodFrameTimeSec = null;
     this.releaseVideoElement(entry.element);
   }
 
@@ -531,6 +781,7 @@ export class MediaPool {
       video.pause();
       video.removeAttribute("src");
       video.load();
+      video.remove?.();
     } catch {
       // Ignore cleanup errors on detached elements.
     }
@@ -717,8 +968,17 @@ function syncVideoPlayback(
   }
 
   entry.lastPrewarmTargetSec = null;
+  entry.lastNudgedKey = null;
 
-  if (video.paused && !entry.playPending && video.readyState >= 2) {
+  // Call `video.play()` immediately (even while `readyState < 2`) so frame 0
+  // inside a user click/Spacebar gesture captures browser autoplay activation
+  // cleanly instead of waiting for a later rAF callback where audio could be blocked!
+  if (
+    video.paused &&
+    !entry.playPending &&
+    !video.error &&
+    video.networkState !== 3
+  ) {
     entry.playPending = true;
     const epoch = entry.playEpoch;
     video.play().then(
@@ -1589,7 +1849,7 @@ function rgbToCbCr(r: number, g: number, b: number): [number, number] {
 
 function drawChromaKeyedSource(
   ctx: CanvasRenderingContext2D,
-  source: HTMLVideoElement | HTMLImageElement,
+  source: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement,
   srcW: number,
   srcH: number,
   drawW: number,
@@ -1861,6 +2121,10 @@ export interface RenderFrameExtraOptions {
   onMediaReady?: () => void;
   /** Reports whether this frame painted with all active video layers ready (used to gate `preserveOnTransientBuffer`). */
   onFrameStatus?: (mediaReady: boolean) => void;
+  /** Paint an immediate non-blocking interim frame (captions + lastGoodFrame/overlays) before awaiting slow paused seeks so captions never vanish. */
+  immediateInterimPaint?: boolean;
+  /** Enable paused black-frame probing + one-shot muted decode nudge for Electron VideoToolbox paused preview (disabled for deterministic offline export). */
+  allowDecodeNudge?: boolean;
 }
 
 function paintVisualLayers(
@@ -1875,6 +2139,7 @@ function paintVisualLayers(
   scaleFactor: number,
   useFastChroma: boolean,
   showSafeZones: boolean,
+  checkPausedBlackFallback = false,
 ): void {
   // Clear canvas with project background.
   ctx.save();
@@ -1945,10 +2210,47 @@ function paintVisualLayers(
       if (asset && url) {
         const entry = mediaPool.getVideo(asset, url);
         const vid = entry.element;
-        if (vid.readyState >= 2 && vid.videoWidth > 0 && vid.videoHeight > 0) {
+        const vidLiveReady =
+          vid.readyState >= 2 &&
+          vid.videoWidth > 0 &&
+          vid.videoHeight > 0 &&
+          !vid.seeking;
+        const vidHasDrawablePixels =
+          vidLiveReady &&
+          (!checkPausedBlackFallback ||
+            !vid.paused ||
+            probeVideoFrameHasContent(vid));
+
+        let sourceEl: HTMLVideoElement | HTMLCanvasElement | null = null;
+        let srcW = 0;
+        let srcH = 0;
+
+        if (vidHasDrawablePixels) {
+          sourceEl = vid;
+          srcW = vid.videoWidth;
+          srcH = vid.videoHeight;
+        } else if (
+          entry.lastGoodFrame &&
+          entry.lastGoodFrame.width > 0 &&
+          entry.lastGoodFrame.height > 0 &&
+          (!vidLiveReady ||
+            (entry.lastGoodFrameTimeSec !== null &&
+              Math.abs(entry.lastGoodFrameTimeSec - layer.sourceTimeSec) <= 0.5))
+        ) {
+          sourceEl = entry.lastGoodFrame;
+          srcW = entry.lastGoodFrame.width;
+          srcH = entry.lastGoodFrame.height;
+        } else if (vidLiveReady) {
+          // Legitimate dark frame when no nearby snapshot overrides it.
+          sourceEl = vid;
+          srcW = vid.videoWidth;
+          srcH = vid.videoHeight;
+        }
+
+        if (sourceEl && srcW > 0 && srcH > 0) {
           const { drawW, drawH } = computeFitDimensions(
-            vid.videoWidth,
-            vid.videoHeight,
+            srcW,
+            srcH,
             targetWidth,
             targetHeight,
             animTransform.fit,
@@ -1958,16 +2260,16 @@ function paintVisualLayers(
           if (clip.chromaKey?.enabled) {
             drawChromaKeyedSource(
               ctx,
-              vid,
-              vid.videoWidth,
-              vid.videoHeight,
+              sourceEl,
+              srcW,
+              srcH,
               drawW,
               drawH,
               clip.chromaKey,
               useFastChroma,
             );
           } else {
-            ctx.drawImage(vid, -drawW / 2, -drawH / 2, drawW, drawH);
+            ctx.drawImage(sourceEl, -drawW / 2, -drawH / 2, drawW, drawH);
           }
           ctx.filter = "none";
         }
@@ -2107,8 +2409,17 @@ export function renderFrameSync(
         syncVideoPlayback(entry, clip.id, sourceTimeSec, clip.speed * globalRate, vol);
         if (entry.element.readyState >= 2 && entry.element.videoWidth > 0) {
           hasReadyVideo = true;
-        } else if (extra?.onMediaReady) {
-          mediaPool.notifyWhenVideoReady(entry, extra.onMediaReady);
+        } else {
+          if (
+            entry.lastGoodFrame &&
+            entry.lastGoodFrame.width > 0 &&
+            entry.lastGoodFrame.height > 0
+          ) {
+            hasNonVideoBase = true;
+          }
+          if (extra?.onMediaReady) {
+            mediaPool.notifyWhenVideoReady(entry, extra.onMediaReady);
+          }
         }
       }
     } else if (clip.kind === "image") {
@@ -2209,13 +2520,65 @@ export async function renderFrameToCanvas(
     assetById.set(asset.id, asset);
   }
 
-  // Wait for exact frame seeks BEFORE resizing/clearing the canvas so the stage
-  // never flashes blank while a video seeks to the requested timestamp.
   const seekTimeoutMs = extra?.seekTimeoutMs ?? 4000;
   const seekToleranceSec = extra?.seekToleranceSec ?? 0.015;
+  const scaleFactor = Math.min(targetWidth, targetHeight) / 1080;
+  const useFastChroma = renderScale < 0.99;
+
+  // Check whether any active video layer needs an async load/seek before painting.
+  // For interactive preview, paint an IMMEDIATE non-blocking frame right now
+  // (using `lastGoodFrame` snapshot if available + ALL captions/overlays/images)
+  // so the canvas NEVER goes blank or hides captions while a 4K video seeks!
+  if (extra?.immediateInterimPaint) {
+    let needsAsyncWait = false;
+    for (const layer of layers) {
+      if (layer.clip.kind !== "video" || !layer.clip.assetId) continue;
+      const asset = assetById.get(layer.clip.assetId);
+      const url = asset ? resolveMediaUrl(asset) : null;
+      if (!asset || !url) continue;
+      const entry = mediaPool.getVideo(asset, url, "auto");
+      const v = entry.element;
+      const dur =
+        Number.isFinite(v.duration) && v.duration > 0
+          ? v.duration
+          : layer.sourceTimeSec + 1;
+      const clamped = clamp(layer.sourceTimeSec, 0, Math.max(0, dur - 0.002));
+      const alreadyReady =
+        !v.seeking &&
+        v.readyState >= 2 &&
+        v.videoWidth > 0 &&
+        Math.abs(v.currentTime - clamped) <= seekToleranceSec;
+      if (!alreadyReady) {
+        needsAsyncWait = true;
+        break;
+      }
+    }
+
+    if (needsAsyncWait) {
+      if (canvas.width !== targetWidth) canvas.width = targetWidth;
+      if (canvas.height !== targetHeight) canvas.height = targetHeight;
+      const interimCtx = canvas.getContext("2d", { alpha: false });
+      if (interimCtx) {
+        paintVisualLayers(
+          interimCtx,
+          project,
+          layers,
+          assetById,
+          mediaPool,
+          resolveMediaUrl,
+          targetWidth,
+          targetHeight,
+          scaleFactor,
+          useFastChroma,
+          Boolean(options?.showSafeZones),
+          Boolean(extra?.allowDecodeNudge),
+        );
+      }
+    }
+  }
+
   let hasActiveVideo = false;
   let hasReadyVideo = false;
-  let hasNonVideoBase = false;
 
   for (const layer of layers) {
     if (extra?.shouldAbort?.()) return;
@@ -2234,10 +2597,47 @@ export async function renderFrameToCanvas(
           extra?.shouldAbort,
         );
         if (extra?.shouldAbort?.()) return;
-        if (
+
+        let decodedReady =
           entry.element.readyState >= 2 &&
           entry.element.videoWidth > 0 &&
-          !entry.element.seeking
+          !entry.element.seeking;
+        let hasContent =
+          decodedReady &&
+          (!extra?.allowDecodeNudge || probeVideoFrameHasContent(entry.element));
+
+        // If Electron/macOS VideoToolbox stalled at `readyState < 2` or evicted
+        // the paused GPU texture (blank pixels), run a silent one-shot 1-frame
+        // muted decode nudge to flush a crisp frame into `lastGoodFrame`.
+        if (extra?.allowDecodeNudge && (!decodedReady || !hasContent)) {
+          const nudged = await nudgePausedVideoDecode(
+            entry,
+            sourceTimeSec,
+            extra?.shouldAbort,
+          );
+          if (extra?.shouldAbort?.()) return;
+          if (nudged) {
+            decodedReady = true;
+            hasContent = true;
+          } else {
+            decodedReady =
+              entry.element.readyState >= 2 &&
+              entry.element.videoWidth > 0 &&
+              !entry.element.seeking;
+            hasContent = decodedReady && probeVideoFrameHasContent(entry.element);
+          }
+        }
+
+        if (decodedReady && hasContent) {
+          hasReadyVideo = true;
+          if (extra?.allowDecodeNudge) {
+            captureVideoSnapshot(entry);
+          }
+        } else if (
+          entry.lastGoodFrame &&
+          entry.lastGoodFrame.width > 0 &&
+          entry.lastGoodFrameTimeSec !== null &&
+          Math.abs(entry.lastGoodFrameTimeSec - sourceTimeSec) <= 0.5
         ) {
           hasReadyVideo = true;
         } else if (extra?.onMediaReady) {
@@ -2251,42 +2651,22 @@ export async function renderFrameToCanvas(
         const entry = mediaPool.getImage(asset, url);
         await entry.ready;
         if (extra?.shouldAbort?.()) return;
-        if (entry.element.complete && entry.element.naturalWidth > 0) {
-          hasNonVideoBase = true;
-        } else if (extra?.onMediaReady) {
-          mediaPool.notifyWhenImageReady(entry, extra.onMediaReady);
+        if (!entry.element.complete || entry.element.naturalWidth === 0) {
+          if (extra?.onMediaReady) {
+            mediaPool.notifyWhenImageReady(entry, extra.onMediaReady);
+          }
         }
       }
-    } else if (clip.kind === "generator") {
-      hasNonVideoBase = true;
     }
   }
 
   if (extra?.shouldAbort?.()) return;
-
-  // If the only visual base layer is a video still decoding after timeout and
-  // the canvas already holds a valid painted frame, hold that frame rather than
-  // flashing black — `onMediaReady` above will paint the new frame automatically
-  // as soon as Chromium finishes decoding it!
-  if (
-    extra?.preserveOnTransientBuffer &&
-    hasActiveVideo &&
-    !hasReadyVideo &&
-    !hasNonVideoBase &&
-    canvas.width === targetWidth &&
-    canvas.height === targetHeight
-  ) {
-    return;
-  }
 
   if (canvas.width !== targetWidth) canvas.width = targetWidth;
   if (canvas.height !== targetHeight) canvas.height = targetHeight;
 
   const ctx = canvas.getContext("2d", { alpha: false });
   if (!ctx) return;
-
-  const scaleFactor = Math.min(targetWidth, targetHeight) / 1080;
-  const useFastChroma = renderScale < 0.99;
 
   paintVisualLayers(
     ctx,
@@ -2300,6 +2680,7 @@ export async function renderFrameToCanvas(
     scaleFactor,
     useFastChroma,
     Boolean(options?.showSafeZones),
+    Boolean(extra?.allowDecodeNudge),
   );
   extra?.onFrameStatus?.(!hasActiveVideo || hasReadyVideo);
 }

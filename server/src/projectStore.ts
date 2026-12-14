@@ -43,7 +43,9 @@ import type {
   TranscriptSegment,
   VideoProject,
 } from "../../shared/types.js";
+import { extractWavWaveformPeaks } from "./audioAnalysis.js";
 import { isSupportedMediaFile, probeMediaFile } from "./mediaProbe.js";
+import { MediaProxyManager } from "./mediaProxy.js";
 
 const MAX_HISTORY_PER_PROJECT = 40;
 const MAX_THUMBNAIL_DATA_URL_LEN = 256 * 1024;
@@ -232,6 +234,7 @@ export class ProjectStore {
   readonly dataDir: string;
   readonly projectsDir: string;
   readonly ffmpegAvailable: boolean;
+  readonly proxyManager: MediaProxyManager;
 
   private readonly projects = new Map<string, VideoProject>();
   private readonly undoStacks = new Map<string, VideoProject[]>();
@@ -244,6 +247,10 @@ export class ProjectStore {
     this.dataDir = resolveDataDir(explicitDataDir);
     this.projectsDir = path.join(this.dataDir, "projects");
     this.ffmpegAvailable = detectFfmpegAvailable();
+    this.proxyManager = new MediaProxyManager(
+      (projectId) => path.join(this.getProjectDir(projectId), "proxies"),
+      { ffmpegAvailable: this.ffmpegAvailable },
+    );
   }
 
   getCapabilities(): EditorCapabilities {
@@ -312,8 +319,26 @@ export class ProjectStore {
           throw new Error("Missing project id");
         }
         const migrated = migrateProject(parsed);
+        let modifiedOnLoad =
+          (parsed as Record<string, unknown>).schemaVersion !==
+          CURRENT_SCHEMA_VERSION;
+        // Backfill missing server-side WAV waveforms cleanly for existing projects.
+        for (const asset of migrated.assets) {
+          if (
+            asset.filePath &&
+            !asset.waveform?.length &&
+            (asset.mimeType === "audio/wav" ||
+              asset.filePath.toLowerCase().endsWith(".wav"))
+          ) {
+            const peaks = await extractWavWaveformPeaks(asset.filePath, 64);
+            if (peaks && peaks.length > 0) {
+              asset.waveform = peaks;
+              modifiedOnLoad = true;
+            }
+          }
+        }
         this.projects.set(migrated.id, migrated);
-        if ((parsed as Record<string, unknown>).schemaVersion !== CURRENT_SCHEMA_VERSION) {
+        if (modifiedOnLoad) {
           await this.persistProject(migrated).catch(() => {});
         }
       } catch (err) {
@@ -782,6 +807,10 @@ export class ProjectStore {
 
       try {
         const info = await probeMediaFile(resolved);
+        const waveform =
+          info.mimeType === "audio/wav"
+            ? await extractWavWaveformPeaks(resolved, 64)
+            : undefined;
         const asset: MediaAsset = {
           id: createId("asset"),
           name: info.name,
@@ -793,6 +822,7 @@ export class ProjectStore {
           ...(info.width !== undefined ? { width: info.width } : {}),
           ...(info.height !== undefined ? { height: info.height } : {}),
           ...(info.hasAudio !== undefined ? { hasAudio: info.hasAudio } : {}),
+          ...(waveform && waveform.length > 0 ? { waveform } : {}),
           createdAt: now,
           source,
         };
@@ -823,6 +853,23 @@ export class ProjectStore {
       this.projects.set(projectId, next);
       this.activeProjectId = projectId;
       await this.persistProject(next);
+
+      // Warm browser compatibility proxies asynchronously for newly imported large video files.
+      for (const asset of imported.slice(-addedCount)) {
+        if (
+          asset.kind === "video" &&
+          asset.filePath &&
+          (asset.sizeBytes ?? 0) >= 64 * 1024
+        ) {
+          this.proxyManager.warmInBackground({
+            projectId,
+            assetId: asset.id,
+            filePath: asset.filePath,
+            mimeType: asset.mimeType,
+            fileName: asset.name,
+          });
+        }
+      }
     }
 
     return {
@@ -875,6 +922,11 @@ export class ProjectStore {
       // Keep MIME-inferred defaults.
     }
 
+    const waveform =
+      mimeType === "audio/wav" || safeName.toLowerCase().endsWith(".wav")
+        ? await extractWavWaveformPeaks(destPath, 64)
+        : undefined;
+
     const now = new Date().toISOString();
     const asset: MediaAsset = {
       id: assetId,
@@ -887,6 +939,7 @@ export class ProjectStore {
       ...(width !== undefined ? { width } : {}),
       ...(height !== undefined ? { height } : {}),
       ...(hasAudio !== undefined ? { hasAudio } : {}),
+      ...(waveform && waveform.length > 0 ? { waveform } : {}),
       createdAt: now,
       source: "uploaded",
     };
@@ -904,6 +957,16 @@ export class ProjectStore {
     this.projects.set(current.id, next);
     this.activeProjectId = current.id;
     await this.persistProject(next);
+
+    if (asset.kind === "video" && opts.data.length >= 64 * 1024) {
+      this.proxyManager.warmInBackground({
+        projectId: current.id,
+        assetId: asset.id,
+        filePath: destPath,
+        mimeType: asset.mimeType,
+        fileName: asset.name,
+      });
+    }
 
     return {
       asset: structuredClone(asset),
@@ -1167,10 +1230,17 @@ export class ProjectStore {
     if (!project) return null;
     const asset = project.assets.find((a) => a.id === assetId);
     if (!asset?.filePath) return null;
-    return {
+    const resolved = await this.proxyManager.resolveForBrowser({
+      projectId,
+      assetId: asset.id,
       filePath: asset.filePath,
       mimeType: asset.mimeType,
       fileName: asset.name,
+    });
+    return {
+      filePath: resolved.filePath,
+      mimeType: resolved.mimeType,
+      fileName: resolved.fileName,
     };
   }
 

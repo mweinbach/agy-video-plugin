@@ -17,6 +17,8 @@ export interface UseVideoEngineParams {
   resolveMediaUrl: MediaUrlResolver;
   selectedClipId: string | null;
   showSafeZones: boolean;
+  /** True once full persisted asset metadata (thumbnails/waveforms) has loaded. */
+  hasHydratedFullState?: boolean;
   onAssetMetadataEnriched?: (
     assetId: string,
     patch: Partial<Pick<MediaAsset, "thumbnailDataUrl" | "waveform">>,
@@ -86,6 +88,7 @@ export function useVideoEngine({
   resolveMediaUrl,
   selectedClipId,
   showSafeZones,
+  hasHydratedFullState = true,
   onAssetMetadataEnriched,
 }: UseVideoEngineParams) {
   const engineRef = useRef<IVideoEngine | null>(null);
@@ -334,14 +337,16 @@ export function useVideoEngine({
     };
   }, [assetsSignature, commitStatsIfChanged]);
 
-  // Defer thumbnail & waveform enrichment strictly outside active playback and
-  // keep loopback HTTP/1.1 connection pool free for the active preview <video>:
-  // - Wait 1200ms after mount/pause so initial paused video frame decodes first.
-  // - Skip automatic full-file waveform decoding on large video files (>25 MiB or >60s)
-  //   so multi-minute 4K/HD footage never saturates loopback I/O or decodeAudioData.
+  // Defer thumbnail & waveform enrichment strictly outside active playback,
+  // ONLY after full persisted metadata has hydrated via app_get_state, and keep
+  // the loopback HTTP/1.1 connection pool free for the active preview <video>:
+  // - Wait 2000ms after mount/pause so initial paused video frame decodes first.
+  // - Skip automatic full-file waveform decoding on large audio (>10 MiB or >90s)
+  //   and large video (>25 MiB or >60s) files so multi-minute assets never saturate
+  //   loopback I/O or decodeAudioData.
   // - Yield briefly between assets so user scrubs/play preempt immediately.
   useEffect(() => {
-    if (playbackState.isPlaying) return;
+    if (playbackState.isPlaying || !hasHydratedFullState) return;
     const engine = engineRef.current;
     const current = projectRef.current;
     if (!engine || !current || !onAssetMetadataEnriched) return;
@@ -361,9 +366,11 @@ export function useVideoEngine({
     let cancelled = false;
     const yieldBriefly = () =>
       new Promise<void>((resolve) => {
-        window.setTimeout(resolve, 120);
+        window.setTimeout(resolve, 200);
       });
 
+    const MAX_AUTO_AUDIO_WAVEFORM_BYTES = 10 * 1024 * 1024;
+    const MAX_AUTO_AUDIO_WAVEFORM_SEC = 90;
     const MAX_AUTO_VIDEO_WAVEFORM_BYTES = 25 * 1024 * 1024;
     const MAX_AUTO_VIDEO_WAVEFORM_SEC = 60;
 
@@ -407,15 +414,20 @@ export function useVideoEngine({
           }
         }
 
-        // Pass 2: audio waveforms (always for audio files; only for small/short videos).
+        // Pass 2: audio waveforms (only for reasonably sized audio & short video clips).
         for (const asset of current.assets) {
           if (cancelled || engine.getPlaybackState().isPlaying) break;
           const waveKey = `${current.id}:${asset.id}:wave`;
+          const isLargeAudio =
+            asset.kind === "audio" &&
+            ((asset.sizeBytes ?? 0) > MAX_AUTO_AUDIO_WAVEFORM_BYTES ||
+              asset.durationSec > MAX_AUTO_AUDIO_WAVEFORM_SEC);
           const isLargeVideo =
             asset.kind === "video" &&
             ((asset.sizeBytes ?? 0) > MAX_AUTO_VIDEO_WAVEFORM_BYTES ||
               asset.durationSec > MAX_AUTO_VIDEO_WAVEFORM_SEC);
           const needsWave =
+            !isLargeAudio &&
             !isLargeVideo &&
             !enrichedAssetsRef.current.has(waveKey) &&
             (!asset.waveform || asset.waveform.length === 0) &&
@@ -448,13 +460,18 @@ export function useVideoEngine({
           }
         }
       })();
-    }, 1200);
+    }, 2000);
 
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [assetsSignature, playbackState.isPlaying, onAssetMetadataEnriched]);
+  }, [
+    assetsSignature,
+    playbackState.isPlaying,
+    hasHydratedFullState,
+    onAssetMetadataEnriched,
+  ]);
 
   const play = useCallback(async (startSec?: number) => {
     const engine = engineRef.current;

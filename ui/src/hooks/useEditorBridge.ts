@@ -179,6 +179,8 @@ export function useEditorBridge() {
     isStandaloneFrame ? "standalone" : "connecting",
   );
   const [isLoading, setIsLoading] = useState(!isStandaloneFrame);
+  const [hasHydratedFullState, setHasHydratedFullState] =
+    useState(isStandaloneFrame);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [incomingExportRequest, setIncomingExportRequest] =
@@ -199,6 +201,8 @@ export function useEditorBridge() {
   const pendingOpsCountRef = useRef(0);
   const refreshSeqRef = useRef(0);
   const hydratedFromServerRef = useRef(false);
+  const fullMetadataProjectIdRef = useRef<string | null>(null);
+  const fullHydrationRequestedForRef = useRef<string | null>(null);
 
   const showToast = useCallback((msg: string | null) => {
     setStatusMessage(msg);
@@ -219,6 +223,7 @@ export function useEditorBridge() {
     isStandaloneRef.current = true;
     setSyncMode("standalone");
     setIsLoading(false);
+    setHasHydratedFullState(true);
     setModels((prev) => (prev.length > 0 ? prev : createStandaloneModels()));
     setTranscriptionCapabilities((prev) => prev ?? createStandaloneTranscriptionCaps());
     if (localProjectsRef.current.size === 0) {
@@ -232,90 +237,132 @@ export function useEditorBridge() {
     }
   }, [syncStandaloneDerivedState]);
 
-  const applyBridgePayload = useCallback((payload: BridgeStatePayload) => {
-    hydratedFromServerRef.current = true;
-    isStandaloneRef.current = false;
-    const nextBase = payload.mediaBaseUrl || "";
-    const nextToken = payload.mediaToken || "";
-    const endpointChanged =
-      nextBase !== mediaBaseUrlRef.current ||
-      nextToken !== mediaTokenRef.current;
-    mediaBaseUrlRef.current = nextBase;
-    mediaTokenRef.current = nextToken;
-    setMediaBaseUrl(nextBase);
-    setMediaToken(nextToken);
-    setProjects(payload.projects || []);
-    setCapabilities(
-      payload.capabilities ?? { ffmpegAvailable: false, platform: "web" },
-    );
-    if (Array.isArray(payload.models)) {
-      setModels(payload.models);
-    }
-    if (payload.transcriptionCapabilities) {
-      setTranscriptionCapabilities(payload.transcriptionCapabilities);
-    }
-    if (typeof payload.canUndo === "boolean") setCanUndo(payload.canUndo);
-    if (typeof payload.canRedo === "boolean") setCanRedo(payload.canRedo);
-
-    const incoming = payload.activeProject ?? null;
-    if (incoming) {
-      const normalized = {
-        ...incoming,
-        transcripts: Array.isArray(incoming.transcripts)
-          ? incoming.transcripts
-          : [],
-        markers: Array.isArray(incoming.markers) ? incoming.markers : [],
-      };
-      setActiveProject((prev) => {
-        if (
-          prev &&
-          prev.id === normalized.id &&
-          pendingOpsCountRef.current > 0 &&
-          prev.revision > normalized.revision
-        ) {
-          return prev;
-        }
-        // Avoid pointless object identity churn (e.g. from fallback polling)
-        // when the server returned the exact same project snapshot and media endpoint.
-        if (
-          !endpointChanged &&
-          prev &&
-          prev.id === normalized.id &&
-          prev.revision === normalized.revision &&
-          prev.updatedAt === normalized.updatedAt &&
-          prev.assets.length === normalized.assets.length &&
-          prev.clips.length === normalized.clips.length &&
-          prev.exports.length === normalized.exports.length &&
-          prev.transcripts.length === normalized.transcripts.length &&
-          prev.markers.length === normalized.markers.length &&
-          (prev.pendingExport?.id ?? null) ===
-            (normalized.pendingExport?.id ?? null) &&
-          prev.assets.every(
-            (a, idx) =>
-              a.id === normalized.assets[idx]?.id &&
-              a.thumbnailDataUrl === normalized.assets[idx]?.thumbnailDataUrl &&
-              (a.waveform?.length ?? 0) ===
-                (normalized.assets[idx]?.waveform?.length ?? 0),
-          )
-        ) {
-          return prev;
-        }
-        return normalized;
-      });
-      if (
-        normalized.pendingExport &&
-        !handledExportIdsRef.current.has(normalized.pendingExport.id)
-      ) {
-        handledExportIdsRef.current.add(normalized.pendingExport.id);
-        setIncomingExportRequest(normalized.pendingExport);
+  const applyBridgePayload = useCallback(
+    (
+      payload: BridgeStatePayload,
+      opts?: { fromModelResult?: boolean },
+    ) => {
+      hydratedFromServerRef.current = true;
+      isStandaloneRef.current = false;
+      const isStrippedModelResult = Boolean(opts?.fromModelResult);
+      const nextBase = payload.mediaBaseUrl || "";
+      const nextToken = payload.mediaToken || "";
+      const endpointChanged =
+        nextBase !== mediaBaseUrlRef.current ||
+        nextToken !== mediaTokenRef.current;
+      mediaBaseUrlRef.current = nextBase;
+      mediaTokenRef.current = nextToken;
+      setMediaBaseUrl(nextBase);
+      setMediaToken(nextToken);
+      setProjects(payload.projects || []);
+      setCapabilities(
+        payload.capabilities ?? { ffmpegAvailable: false, platform: "web" },
+      );
+      if (Array.isArray(payload.models)) {
+        setModels(payload.models);
       }
-    } else {
-      setActiveProject(null);
-    }
+      if (payload.transcriptionCapabilities) {
+        setTranscriptionCapabilities(payload.transcriptionCapabilities);
+      }
+      if (typeof payload.canUndo === "boolean") setCanUndo(payload.canUndo);
+      if (typeof payload.canRedo === "boolean") setCanRedo(payload.canRedo);
 
-    setIsLoading(false);
-    setErrorMessage(null);
-  }, []);
+      const incoming = payload.activeProject ?? null;
+      if (incoming) {
+        if (!isStrippedModelResult) {
+          fullMetadataProjectIdRef.current = incoming.id;
+          fullHydrationRequestedForRef.current = incoming.id;
+          setHasHydratedFullState(true);
+        } else if (
+          incoming.assets.length === 0 ||
+          fullMetadataProjectIdRef.current === incoming.id
+        ) {
+          setHasHydratedFullState(true);
+        } else {
+          setHasHydratedFullState(false);
+        }
+
+        const normalized = {
+          ...incoming,
+          transcripts: Array.isArray(incoming.transcripts)
+            ? incoming.transcripts
+            : [],
+          markers: Array.isArray(incoming.markers) ? incoming.markers : [],
+        };
+        setActiveProject((prev) => {
+          if (
+            prev &&
+            prev.id === normalized.id &&
+            pendingOpsCountRef.current > 0 &&
+            prev.revision > normalized.revision
+          ) {
+            return prev;
+          }
+          // Preserve already-hydrated thumbnails & waveforms when a compact
+          // model-facing ontoolresult (e.g. open_editor) strips heavy fields.
+          const mergedAssets =
+            isStrippedModelResult && prev && prev.id === normalized.id
+              ? normalized.assets.map((asset) => {
+                  const prevAsset = prev.assets.find((a) => a.id === asset.id);
+                  if (!prevAsset) return asset;
+                  return {
+                    ...asset,
+                    thumbnailDataUrl:
+                      asset.thumbnailDataUrl ?? prevAsset.thumbnailDataUrl,
+                    waveform: asset.waveform ?? prevAsset.waveform,
+                  };
+                })
+              : normalized.assets;
+          const mergedNormalized =
+            mergedAssets === normalized.assets
+              ? normalized
+              : { ...normalized, assets: mergedAssets };
+
+          // Avoid pointless object identity churn (e.g. from fallback polling)
+          // when the server returned the exact same project snapshot and media endpoint.
+          if (
+            !endpointChanged &&
+            prev &&
+            prev.id === mergedNormalized.id &&
+            prev.revision === mergedNormalized.revision &&
+            prev.updatedAt === mergedNormalized.updatedAt &&
+            prev.assets.length === mergedNormalized.assets.length &&
+            prev.clips.length === mergedNormalized.clips.length &&
+            prev.exports.length === mergedNormalized.exports.length &&
+            prev.transcripts.length === mergedNormalized.transcripts.length &&
+            prev.markers.length === mergedNormalized.markers.length &&
+            (prev.pendingExport?.id ?? null) ===
+              (mergedNormalized.pendingExport?.id ?? null) &&
+            prev.assets.every(
+              (a, idx) =>
+                a.id === mergedNormalized.assets[idx]?.id &&
+                a.thumbnailDataUrl ===
+                  mergedNormalized.assets[idx]?.thumbnailDataUrl &&
+                (a.waveform?.length ?? 0) ===
+                  (mergedNormalized.assets[idx]?.waveform?.length ?? 0),
+            )
+          ) {
+            return prev;
+          }
+          return mergedNormalized;
+        });
+        if (
+          normalized.pendingExport &&
+          !handledExportIdsRef.current.has(normalized.pendingExport.id)
+        ) {
+          handledExportIdsRef.current.add(normalized.pendingExport.id);
+          setIncomingExportRequest(normalized.pendingExport);
+        }
+      } else {
+        setActiveProject(null);
+        setHasHydratedFullState(true);
+      }
+
+      setIsLoading(false);
+      setErrorMessage(null);
+    },
+    [],
+  );
 
   const { app, isConnected, error: appError } = useApp({
     appInfo: { name: "agy-video-plugin", version: "0.1.0" },
@@ -330,7 +377,7 @@ export function useEditorBridge() {
       createdApp.ontoolresult = (result) => {
         const structured = extractStructuredPayload(result);
         if (isBridgePayload(structured)) {
-          applyBridgePayload(structured);
+          applyBridgePayload(structured, { fromModelResult: true });
         }
       };
 
@@ -459,10 +506,29 @@ export function useEditorBridge() {
     if (!isConnected || !hostCaps.canCallServer) return;
     isStandaloneRef.current = false;
     setSyncMode((prev) => (prev === "live" ? prev : "connected"));
+    const curId = activeProject?.id ?? null;
     if (!hydratedFromServerRef.current) {
       void refreshState();
+      return;
     }
-  }, [isConnected, hostCaps.canCallServer, refreshState]);
+    // Model-facing open_editor strips persisted thumbnails/waveforms to stay <1 MiB;
+    // fetch full asset metadata once via app_get_state so the UI reuses disk cache
+    // instead of re-probing large videos/audio files on every launch.
+    if (
+      curId &&
+      !hasHydratedFullState &&
+      fullHydrationRequestedForRef.current !== curId
+    ) {
+      fullHydrationRequestedForRef.current = curId;
+      void refreshState(curId);
+    }
+  }, [
+    isConnected,
+    hostCaps.canCallServer,
+    refreshState,
+    activeProject?.id,
+    hasHydratedFullState,
+  ]);
 
   const refreshStateRef = useRef(refreshState);
   refreshStateRef.current = refreshState;
@@ -2000,6 +2066,7 @@ export function useEditorBridge() {
     canRedo,
     syncMode,
     isLoading,
+    hasHydratedFullState,
     statusMessage,
     errorMessage,
     hostCapabilities: hostCaps,

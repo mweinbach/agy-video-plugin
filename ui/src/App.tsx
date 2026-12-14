@@ -233,6 +233,7 @@ export function App() {
     resolveMediaUrl: bridge.resolveMediaUrl,
     selectedClipId: primarySelectedClipId,
     showSafeZones,
+    hasHydratedFullState: bridge.hasHydratedFullState,
     onAssetMetadataEnriched: bridge.updateAssetMetadata,
   });
 

@@ -338,6 +338,8 @@ export class VideoEngine implements IVideoEngine {
         seekToleranceSec: useStrictSeek ? 0.015 : 0.18,
         preserveOnTransientBuffer:
           isAttachedPreview && this.paintedProjectId === project.id,
+        immediateInterimPaint: isAttachedPreview,
+        allowDecodeNudge: isAttachedPreview,
         onMediaReady: isAttachedPreview
           ? () => this.handlePausedMediaReady()
           : undefined,
