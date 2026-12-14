@@ -1075,7 +1075,7 @@ async function main(): Promise<void> {
     {
       title: "Create Video Project",
       description:
-        "Create a new Video Studio project with the desired aspect ratio, frame rate, and optional starter demo reel.",
+        "Create a new blank Video Studio project with the desired aspect ratio and frame rate.",
       inputSchema: z.object({
         name: z.string().optional().describe("Display name for the project."),
         aspectRatio: aspectRatioSchema
@@ -1087,10 +1087,6 @@ async function main(): Promise<void> {
           .max(120)
           .optional()
           .describe("Frame rate in fps (default 30)."),
-        starterDemo: z
-          .boolean()
-          .optional()
-          .describe("When true, seed the project with the 8-second starter reel."),
       }),
     },
     async (args) => {
@@ -2195,12 +2191,11 @@ async function main(): Promise<void> {
     "app_create_project",
     {
       title: "Create Project (UI)",
-      description: "Create a new project from the Video Studio UI.",
+      description: "Create a new blank project from the Video Studio UI.",
       inputSchema: z.object({
         name: z.string().optional(),
         aspectRatio: aspectRatioSchema.optional(),
         fps: z.number().min(12).max(120).optional(),
-        starterDemo: z.boolean().optional(),
       }),
       _meta: APP_ONLY_META,
     },

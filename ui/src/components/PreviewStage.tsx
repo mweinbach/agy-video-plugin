@@ -478,10 +478,12 @@ export function PreviewStage({
           )}
 
           {project && project.clips.length === 0 && (
-            <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1 p-4 text-center text-[12px] font-semibold text-[#a1aab8]">
-              <span>Empty timeline</span>
-              <span className="text-[11px] font-normal text-[#6e7787]">
-                Import media, add captions, or drop a generator
+            <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1.5 p-5 text-center">
+              <span className="text-[12px] font-semibold tracking-[-0.01em] text-[#a1aab8]">
+                Empty timeline
+              </span>
+              <span className="max-w-[200px] text-[11px] leading-[1.4] font-normal text-[#6e7787]">
+                Import media or ask the agent to start editing
               </span>
             </div>
           )}

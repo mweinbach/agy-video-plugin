@@ -713,7 +713,7 @@ describe("server/src/projectStore persistence, transcripts, bundles & corrupt re
       const store = new projectStoreMod.ProjectStore(tmpDir);
       await store.init();
 
-      // Corrupt backup preserved, and starter demo auto-seeded cleanly!
+      // Corrupt backup preserved, and clean blank project initialized automatically!
       const corruptEntries = await fs.readdir(corruptDir);
       assert.ok(
         corruptEntries.some((f) => f.startsWith("project.json.corrupt.")),
@@ -722,6 +722,12 @@ describe("server/src/projectStore persistence, transcripts, bundles & corrupt re
 
       const active = await store.getOrCreateActiveProject();
       assert.equal(active.schemaVersion, 3);
+      assert.equal(active.name, "Untitled Project");
+      assert.equal(active.clips.length, 0);
+      assert.equal(active.markers.length, 0);
+      assert.equal(active.assets.length, 0);
+      assert.equal(active.feed.length, 0);
+      assert.equal(active.durationSec, 0);
 
       // Transcript CRUD
       const { transcript } = await store.addTranscript(
@@ -812,7 +818,7 @@ describe("server/src/mediaHttp auth, 206 Range, SSE, transcribe & bundle endpoin
       },
       async exportProjectBundle(pid) {
         if (pid !== "p1") return null;
-        return { fileName: "demo.agyvideo.json", bundle: { bundleVersion: 2, project: { id: "p1" } } };
+        return { fileName: "project.agyvideo.json", bundle: { bundleVersion: 2, project: { id: "p1" } } };
       },
     });
 
@@ -835,7 +841,7 @@ describe("server/src/mediaHttp auth, 206 Range, SSE, transcribe & bundle endpoin
       assert.equal(await r206.text(), "0123456789");
 
       // POST /transcribe/:projectId
-      const wavPayload = Buffer.from("RIFF-MOCK-WAV");
+      const wavPayload = Buffer.from("RIFF-TEST-WAV");
       const trRes = await fetch(`${srv.origin}/transcribe/p1`, {
         method: "POST",
         headers: {
@@ -862,7 +868,7 @@ describe("server/src/mediaHttp auth, 206 Range, SSE, transcribe & bundle endpoin
       // GET /projects/:projectId/bundle
       const bundleRes = await fetch(`${srv.origin}/projects/p1/bundle?token=${srv.token}`);
       assert.equal(bundleRes.status, 200);
-      assert.match(bundleRes.headers.get("content-disposition") || "", /demo\.agyvideo\.json/);
+      assert.match(bundleRes.headers.get("content-disposition") || "", /project\.agyvideo\.json/);
       const bundleJson = await bundleRes.json();
       assert.equal(bundleJson.bundleVersion, 2);
 
@@ -949,7 +955,13 @@ describe("scripts/server.mjs stdio MCP integration", () => {
       assert.equal(openRes.structuredContent.models.length, 10);
       assert.ok(openRes.structuredContent.transcriptionCapabilities);
       assert.equal(typeof openRes.structuredContent.transcriptionCapabilities.winMlAvailable, "boolean");
-      const pid = openRes.structuredContent.activeProject.id;
+      const activeProj = openRes.structuredContent.activeProject;
+      assert.equal(activeProj.name, "Untitled Project");
+      assert.equal(activeProj.clips.length, 0);
+      assert.equal(activeProj.markers.length, 0);
+      assert.equal(activeProj.feed.length, 0);
+      assert.equal(activeProj.durationSec, 0);
+      const pid = activeProj.id;
 
       // list_transcription_models + app_list_models
       const listModelsRes = await client.callTool({

@@ -15,13 +15,11 @@ import {
 import os from "node:os";
 import path from "node:path";
 import {
-  ASPECT_PRESETS,
   CURRENT_SCHEMA_VERSION,
   MAX_FEED_EVENTS,
   applyEditOperations,
   createDefaultProject,
   createId,
-  createStarterDemoProject,
   migrateProject,
   recalculateDuration,
   summarizeProject,
@@ -332,10 +330,14 @@ export class ProjectStore {
     }
 
     if (this.projects.size === 0) {
-      const demo = createStarterDemoProject();
-      this.projects.set(demo.id, demo);
-      this.activeProjectId = demo.id;
-      await this.persistProject(demo);
+      const blank = createDefaultProject({
+        name: "Untitled Project",
+        aspectRatio: "9:16",
+        fps: 30,
+      });
+      this.projects.set(blank.id, blank);
+      this.activeProjectId = blank.id;
+      await this.persistProject(blank);
     } else {
       const sorted = this.getSortedProjects();
       this.activeProjectId = sorted[0]?.id ?? null;
@@ -415,42 +417,28 @@ export class ProjectStore {
       return structuredClone(sorted[0]);
     }
 
-    const demo = createStarterDemoProject();
-    this.projects.set(demo.id, demo);
-    this.activeProjectId = demo.id;
-    await this.persistProject(demo);
-    return structuredClone(demo);
+    const blank = createDefaultProject({
+      name: "Untitled Project",
+      aspectRatio: "9:16",
+      fps: 30,
+    });
+    this.projects.set(blank.id, blank);
+    this.activeProjectId = blank.id;
+    await this.persistProject(blank);
+    return structuredClone(blank);
   }
 
   async createProject(opts?: {
     name?: string;
     aspectRatio?: AspectRatio;
     fps?: number;
-    starterDemo?: boolean;
   }): Promise<VideoProject> {
     await this.init();
-    let project: VideoProject;
-    if (opts?.starterDemo) {
-      project = createStarterDemoProject(createId("proj"));
-      if (opts.name?.trim()) {
-        project.name = opts.name.trim();
-      }
-      if (opts.aspectRatio && opts.aspectRatio !== project.aspectRatio) {
-        const preset = ASPECT_PRESETS[opts.aspectRatio];
-        project.aspectRatio = opts.aspectRatio;
-        project.width = preset.width;
-        project.height = preset.height;
-      }
-      if (opts.fps !== undefined && Number.isFinite(opts.fps)) {
-        project.fps = Math.max(12, Math.min(120, Math.round(opts.fps)));
-      }
-    } else {
-      project = createDefaultProject({
-        name: opts?.name,
-        aspectRatio: opts?.aspectRatio,
-        fps: opts?.fps,
-      });
-    }
+    const project = createDefaultProject({
+      name: opts?.name,
+      aspectRatio: opts?.aspectRatio,
+      fps: opts?.fps,
+    });
 
     this.projects.set(project.id, project);
     this.activeProjectId = project.id;

@@ -74,7 +74,6 @@ export interface TopBarProps {
   onCreateProject: (opts: {
     name?: string;
     aspectRatio: AspectRatio;
-    starterDemo: boolean;
   }) => void;
   onRenameProject: (name: string) => void;
   onChangeAspectRatio: (ratio: AspectRatio) => void;
@@ -118,7 +117,6 @@ export function TopBar({
   const [newPopoverOpen, setNewPopoverOpen] = useState(false);
   const [newName, setNewName] = useState("");
   const [newAspect, setNewAspect] = useState<AspectRatio>("9:16");
-  const [newStarterDemo, setNewStarterDemo] = useState(false);
 
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const importJsonInputRef = useRef<HTMLInputElement | null>(null);
@@ -149,10 +147,8 @@ export function TopBar({
     onCreateProject({
       name: newName.trim() || undefined,
       aspectRatio: newAspect,
-      starterDemo: newStarterDemo,
     });
     setNewName("");
-    setNewStarterDemo(false);
     setNewPopoverOpen(false);
   };
 
@@ -179,7 +175,7 @@ export function TopBar({
       : syncMode === "connected"
         ? "Connected"
         : syncMode === "standalone"
-          ? "Local demo"
+          ? "Standalone"
           : "Connecting";
 
   const syncDotClass =
@@ -363,7 +359,7 @@ export function TopBar({
                   Name
                 </span>
                 <Input
-                  placeholder="Summer Reel"
+                  placeholder="Untitled Project"
                   value={newName}
                   onChange={(e) => setNewName(e.target.value)}
                   autoFocus
@@ -391,14 +387,6 @@ export function TopBar({
                   ))}
                 </div>
               </div>
-              <label className="flex cursor-pointer items-center gap-2 text-[12px] text-[#a1aab8]">
-                <input
-                  type="checkbox"
-                  checked={newStarterDemo}
-                  onChange={(e) => setNewStarterDemo(e.target.checked)}
-                />
-                <span>Include 8s starter demo reel</span>
-              </label>
               <Button variant="primary" size="sm" type="submit" className="w-full">
                 Create project
               </Button>

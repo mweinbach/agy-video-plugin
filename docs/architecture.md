@@ -146,8 +146,7 @@ Pure deterministic state transitions and constants:
 | `generateCaptionsFromTranscript(transcript, opts?)` | Pure converter turning word-level or segment-level `TranscriptRecord`s into punchy 3–6 word `add_captions_batch` operations with relative `wordTimings`, `karaokeMode: true`, pause/punctuation breaks, and stopword-aware `highlightWord` selection. |
 | `MIN_CLIP_DURATION_SEC`, `MAX_FEED_EVENTS` | Guardrails: `0.05s` minimum clip/split segment, `200` retained feed events. |
 | `createDefaultTracks()` | Seeds 4 standard tracks: `track-text`, `track-overlay`, `track-video`, `track-audio`. |
-| `createDefaultProject(opts?)` | Creates an empty project with default tracks and an initial system `FeedEvent`. |
-| `createStarterDemoProject(id?)` | Seeds an 8.0s `9:16` demo reel (3 gradient/title-card scenes, beat visualizer overlay, 3 animated captions, 120 BPM beat generator) playable immediately with zero local files. |
+| `createDefaultProject(opts?)` | Creates a clean blank project (`"Untitled Project"`) with 4 default tracks and empty `assets`, `clips`, `markers`, `transcripts`, `exports`, and `feed`. |
 | `applyEditOperations(project, ops, actor, summary?)` | Clones via `structuredClone`, applies all ops atomically with validation/clamping, increments `revision`, updates `updatedAt`, recalculates `durationSec`, and appends a `FeedEvent`. |
 | `splitClipInProject(...)`, `deleteClipInProject(...)` | Single-operation convenience wrappers around `applyEditOperations`. |
 | `recalculateDuration(project)` | Max `clip.startSec + clip.durationSec` rounded to milliseconds (`roundSec`). |

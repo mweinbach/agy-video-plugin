@@ -12,7 +12,7 @@ Use the `agy-video-plugin` MCP tools to build and iterate on video edits live in
 | Tool | When to use |
 | :--- | :--- |
 | `open_editor` | Open or focus the Video Studio UI (optionally targeting a specific `projectId`). Call this early so the user sees live progress. |
-| `create_project` | Start a fresh project (`name`, `aspectRatio`: `"9:16" \| "16:9" \| "1:1" \| "4:5"`, `fps`, optional `starterDemo`). |
+| `create_project` | Start a fresh blank project (`name`, `aspectRatio`: `"9:16" \| "16:9" \| "1:1" \| "4:5"`, `fps`). |
 | `scan_workspace_media` | Discover video, image, and audio assets in the user's workspace before importing. |
 | `import_media` | Register one or more local media files into the active project's media bin (probing dimensions & duration automatically). |
 | `apply_edit_plan` | Apply one or more atomic `EditOperation` steps (`add_clip`, `update_clip`, `delete_clip`, `split_clip`, `add_track`, `update_track`, `delete_track`, `set_canvas`, `rename_project`, `add_captions_batch`, `add_marker`, `delete_marker`, `apply_motion_preset`, `remove_silences`) with a clear `summary`. |

@@ -92,7 +92,7 @@ Active whenever modals are closed and focus is not inside `<input>`, `<textarea>
    - Uploads & exports: primary binary `POST /upload/:projectId` and `POST /export/:projectId`, with automatic `512 KB` base64 chunked MCP fallbacks (`app_save_upload_chunk`, `app_save_export_chunk`).
    - Transcription: when browser `extractAudioWav16k` produces a WAV `Blob`, POSTs directly to `POST /transcribe/:projectId` with `X-Plugin-Token` and URI-encoded `X-Transcribe-Meta`; otherwise calls `app_transcribe_asset`.
    - Model, audio analysis & transcript actions: `refreshModels`, `downloadModel`, `cancelModelDownload`, `deleteModel`, `installRuntime` (`"cohere-transcribe" | "winml-transcribe" | "whisper-cli"`), `detectSilencesServer` (calling `app_detect_silences`), `saveTranscript`, `updateTranscript`, `generateCaptionsFromTranscript` (supporting `karaokeMode`), `exportProjectJson`, `importProjectJson`.
-5. **Standalone Preview Mode**: Activates automatically when `window.parent === window`, on `appError`, or after a `2800ms` handshake timeout — hydrating `createStarterDemoProject()`, all 10 `WHISPER_MODEL_CATALOG` entries, and platform-aware standalone `TranscriptionCapabilities` (including `winMlAvailable` / `coreAiAvailable`) in memory with `URL.createObjectURL` media/export handling (revoked on unmount).
+5. **Standalone Preview Mode**: Activates automatically when `window.parent === window`, on `appError`, or after a `2800ms` handshake timeout — hydrating a clean blank project via `createDefaultProject({ name: "Untitled Project", aspectRatio: "9:16", fps: 30 })`, all 10 `WHISPER_MODEL_CATALOG` entries, and platform-aware standalone `TranscriptionCapabilities` (including `winMlAvailable` / `coreAiAvailable`) in memory with `URL.createObjectURL` media/export handling (revoked on unmount).
 
 ### Video Engine Hook (`ui/src/hooks/useVideoEngine.ts`)
 
@@ -147,7 +147,7 @@ npm run package         # Stage minimal 7-file runtime bundle & cross-platform .
 
 ### Debugging Checklist
 
-- **Sync dot in `TopBar`**: Green (`Live sync`) = SSE connected; Cyan (`Connected`) = MCP connected with 5s polling fallback; Amber (`Local demo`) = standalone mode.
+- **Sync dot in `TopBar`**: Green (`Live sync`) = SSE connected; Cyan (`Connected`) = MCP connected with 5s polling fallback; Amber (`Standalone`) = standalone mode.
 - **Server logs**: Use `console.error(...)` only; never write to `stdout`.
 - **CSP / CORS checks**: Verify `resources/read` returns `_meta.ui.csp` matching `open_editor`'s `mediaBaseUrl`, and verify `<video>`/`<img>` elements set `crossOrigin = "anonymous"` before `.src`.
 

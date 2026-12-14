@@ -125,18 +125,27 @@ function formatRulerTime(sec: number): string {
   return `${mins}:${String(Math.round(rem)).padStart(2, "0")}`;
 }
 
-function generateSyntheticWaveform(seedText: string, bars: number): number[] {
-  let hash = 2166136261;
-  for (let i = 0; i < seedText.length; i += 1) {
-    hash ^= seedText.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
+function buildBeatGridPeaks(
+  bpm: number,
+  durationSec: number,
+  barCount: number,
+): number[] {
+  const safeBpm = Math.max(40, Math.min(240, bpm || 120));
+  const beatPeriodSec = 60 / safeBpm;
+  const totalSec = Math.max(0.1, durationSec);
   const out: number[] = [];
-  for (let i = 0; i < bars; i += 1) {
-    const beatAccent = i % 4 === 0 ? 0.35 : i % 2 === 0 ? 0.18 : 0.05;
-    hash = Math.imul(hash ^ (i + 17), 16777619);
-    const pseudo = ((hash >>> 0) % 100) / 100;
-    out.push(Math.min(1, 0.22 + beatAccent + pseudo * 0.42));
+  for (let i = 0; i < barCount; i += 1) {
+    const t = (i / Math.max(1, barCount)) * totalSec;
+    const beatPos = t / beatPeriodSec;
+    const frac = beatPos - Math.floor(beatPos);
+    const beatIndex = Math.floor(beatPos);
+    if (frac < 0.22) {
+      out.push(beatIndex % 4 === 0 ? 0.92 : beatIndex % 2 === 0 ? 0.68 : 0.52);
+    } else if (Math.abs(frac - 0.5) < 0.12) {
+      out.push(0.32);
+    } else {
+      out.push(0.14);
+    }
   }
   return out;
 }
@@ -167,12 +176,14 @@ function TrackIcon({ type }: { type: TrackType }) {
 
 const WaveformCanvas = memo(function WaveformCanvas({
   peaks,
-  seed,
+  beatBpm,
+  durationSec,
   widthPx,
   color,
 }: {
   peaks?: number[];
-  seed: string;
+  beatBpm?: number;
+  durationSec: number;
   widthPx: number;
   color: string;
 }) {
@@ -193,11 +204,20 @@ const WaveformCanvas = memo(function WaveformCanvas({
     ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, cssW, cssH);
 
+    const hasRealPeaks = Boolean(peaks && peaks.length > 0);
+    if (!hasRealPeaks && beatBpm === undefined) {
+      // Subtle flat baseline until real audio peaks finish extracting.
+      ctx.fillStyle = color;
+      ctx.globalAlpha = 0.45;
+      ctx.fillRect(0, cssH - 3, cssW, 1.5);
+      ctx.globalAlpha = 1;
+      return;
+    }
+
     const barCount = Math.max(8, Math.min(180, Math.floor(cssW / 4)));
-    const source =
-      peaks && peaks.length > 0
-        ? peaks
-        : generateSyntheticWaveform(seed, barCount);
+    const source = hasRealPeaks
+      ? peaks!
+      : buildBeatGridPeaks(beatBpm!, durationSec, barCount);
 
     const gap = 1.5;
     const barW = Math.max(1.5, (cssW - gap * (barCount - 1)) / barCount);
@@ -214,7 +234,7 @@ const WaveformCanvas = memo(function WaveformCanvas({
       const y = cssH - h;
       ctx.fillRect(x, y, barW, h);
     }
-  }, [peaks, seed, clampedWidth, color]);
+  }, [peaks, beatBpm, durationSec, clampedWidth, color]);
 
   return (
     <canvas
@@ -1294,7 +1314,13 @@ export function Timeline({
                         {showWaveform && widthPx >= 28 && (
                           <WaveformCanvas
                             peaks={asset?.waveform}
-                            seed={clip.id}
+                            beatBpm={
+                              clip.kind === "generator" &&
+                              clip.generator?.kind === "beat"
+                                ? (clip.generator.bpm ?? 120)
+                                : undefined
+                            }
+                            durationSec={displayDur}
                             widthPx={widthPx - 12}
                             color={
                               clip.kind === "video" ? "#7dd3fc" : "#6ee7b7"

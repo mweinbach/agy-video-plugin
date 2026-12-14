@@ -25,7 +25,6 @@ import {
   applyEditOperations,
   createDefaultProject,
   createId,
-  createStarterDemoProject,
   generateCaptionsFromTranscript as buildCaptionOpsFromTranscript,
   migrateProject,
   recalculateDuration,
@@ -216,16 +215,20 @@ export function useEditorBridge() {
     setCanRedo((localRedoRef.current.get(proj.id)?.length ?? 0) > 0);
   }, []);
 
-  const hydrateStandaloneDemo = useCallback(() => {
+  const hydrateStandaloneProject = useCallback(() => {
     isStandaloneRef.current = true;
     setSyncMode("standalone");
     setIsLoading(false);
     setModels((prev) => (prev.length > 0 ? prev : createStandaloneModels()));
     setTranscriptionCapabilities((prev) => prev ?? createStandaloneTranscriptionCaps());
     if (localProjectsRef.current.size === 0) {
-      const demo = createStarterDemoProject();
-      localProjectsRef.current.set(demo.id, demo);
-      syncStandaloneDerivedState(demo);
+      const blank = createDefaultProject({
+        name: "Untitled Project",
+        aspectRatio: "9:16",
+        fps: 30,
+      });
+      localProjectsRef.current.set(blank.id, blank);
+      syncStandaloneDerivedState(blank);
     }
   }, [syncStandaloneDerivedState]);
 
@@ -399,26 +402,26 @@ export function useEditorBridge() {
     }
   }, [app, hostCaps.canCallServer, callTool]);
 
-  // Hydrate standalone demo outside Antigravity iframe or if handshake times out.
+  // Hydrate standalone project outside Antigravity iframe or if handshake times out.
   useEffect(() => {
     if (isStandaloneFrame) {
-      hydrateStandaloneDemo();
+      hydrateStandaloneProject();
       return;
     }
     if (appError) {
-      hydrateStandaloneDemo();
+      hydrateStandaloneProject();
       return;
     }
     if (!isConnected) {
       const timer = window.setTimeout(() => {
         if (!hydratedFromServerRef.current) {
-          hydrateStandaloneDemo();
+          hydrateStandaloneProject();
         }
       }, 2800);
       return () => window.clearTimeout(timer);
     }
     return undefined;
-  }, [isStandaloneFrame, appError, isConnected, hydrateStandaloneDemo]);
+  }, [isStandaloneFrame, appError, isConnected, hydrateStandaloneProject]);
 
   useEffect(() => {
     if (!isConnected || !hostCaps.canCallServer) return;
@@ -662,18 +665,14 @@ export function useEditorBridge() {
       name?: string;
       aspectRatio?: AspectRatio;
       fps?: number;
-      starterDemo?: boolean;
     }) => {
       setErrorMessage(null);
       if (isStandaloneRef.current) {
-        const created = opts?.starterDemo
-          ? createStarterDemoProject(createId("proj"))
-          : createDefaultProject({
-              name: opts?.name,
-              aspectRatio: opts?.aspectRatio ?? "9:16",
-              fps: opts?.fps ?? 30,
-            });
-        if (opts?.name?.trim()) created.name = opts.name.trim();
+        const created = createDefaultProject({
+          name: opts?.name?.trim() || "Untitled Project",
+          aspectRatio: opts?.aspectRatio ?? "9:16",
+          fps: opts?.fps ?? 30,
+        });
         syncStandaloneDerivedState(created);
         showToast(`Created "${created.name}"`);
         return created;
@@ -683,9 +682,6 @@ export function useEditorBridge() {
           ...(opts?.name ? { name: opts.name } : {}),
           ...(opts?.aspectRatio ? { aspectRatio: opts.aspectRatio } : {}),
           ...(opts?.fps ? { fps: opts.fps } : {}),
-          ...(opts?.starterDemo !== undefined
-            ? { starterDemo: opts.starterDemo }
-            : {}),
         });
         if (isBridgePayload(structured)) {
           applyBridgePayload(structured);
@@ -716,7 +712,7 @@ export function useEditorBridge() {
         localUndoRef.current.delete(projectId);
         localRedoRef.current.delete(projectId);
         if (localProjectsRef.current.size === 0) {
-          const fresh = createDefaultProject({ name: "Untitled Edit" });
+          const fresh = createDefaultProject({ name: "Untitled Project" });
           localProjectsRef.current.set(fresh.id, fresh);
         }
         const next = Array.from(localProjectsRef.current.values())[0];
@@ -1045,7 +1041,7 @@ export function useEditorBridge() {
 
       if (isStandaloneRef.current) {
         throw new Error(
-          "Server transcription requires Antigravity MCP server. Use Live Mic Dictation in standalone demo mode.",
+          "Server transcription requires Antigravity MCP server. Use Live Mic Dictation in standalone mode.",
         );
       }
 

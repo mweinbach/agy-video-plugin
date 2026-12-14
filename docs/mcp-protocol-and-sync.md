@@ -33,7 +33,7 @@ See also [Architecture](./architecture.md), [Compositor & Export Engine](./compo
 ### Startup Order (`server/src/index.ts`)
 
 1. **Resolve data directory** via `parseDataDirArg(process.argv.slice(2))` (`--data-dir <dir>` or `--data-dir=<dir>`, falling back to `process.env.PLUGIN_DATA`, then `path.join(os.tmpdir(), "agy-video-plugin-data")`).
-2. **Initialize `ProjectStore`** (`await store.init()`), sweeping abandoned `tmp/` scratch files, loading and migrating `project.json` files to `schemaVersion: 3` via `migrateProject()`, preserving corrupt backups cleanly, or seeding the 8-second 9:16 starter demo reel (`createStarterDemoProject()`).
+2. **Initialize `ProjectStore`** (`await store.init()`), sweeping abandoned `tmp/` scratch files, loading and migrating `project.json` files to `schemaVersion: 3` via `migrateProject()`, preserving corrupt backups cleanly, or initializing a clean blank project (`createDefaultProject()`).
 3. **Create `ModelManager`** bound to `store.dataDir` with progress, model-update, and runtime-status callbacks wired to SSE broadcasts.
 4. **Start `startMediaHttpServer(...)` BEFORE registering MCP resources or connecting stdio** so the ephemeral loopback origin (`http://127.0.0.1:<port>`) and per-process secret `token` are known immediately.
 5. **Register the MCP App UI resource** (`ui://agy-video-plugin/app.html`) via `registerAppResource` with `RESOURCE_MIME_TYPE` (`text/html;profile=mcp-app`) and `_meta.ui`:
@@ -64,7 +64,7 @@ All 20 model-callable tools return human-readable `content` text plus typed `str
 | `open_editor` | `{ projectId?: string }` *(all optional; registers UI `aux_pane` & `global` entrypoints titled `"Video Studio"` targeting `ui://agy-video-plugin/app.html`)* | `EditorBridgePayload` with heavy asset/word fields stripped (`mediaBaseUrl`, `mediaToken`, `projects`, `activeProject`, `capabilities`, `canUndo`, `canRedo`, `models`, `transcriptionCapabilities`) | None |
 | `list_projects` | `{}` | `{ projects: ProjectSummary[] }` | None |
 | `get_project` | `{ projectId?: string }` | `{ project: VideoProject, canUndo, canRedo }` (heavy fields stripped) | None |
-| `create_project` | `{ name?: string, aspectRatio?: "9:16" \| "16:9" \| "1:1" \| "4:5", fps?: number (12–120), starterDemo?: boolean }` | `{ project: VideoProject, projects: ProjectSummary[] }` (heavy fields stripped) | `projects_changed`, `project_updated` |
+| `create_project` | `{ name?: string, aspectRatio?: "9:16" \| "16:9" \| "1:1" \| "4:5", fps?: number (12–120) }` | `{ project: VideoProject, projects: ProjectSummary[] }` (heavy fields stripped) | `projects_changed`, `project_updated` |
 | `delete_project` | `{ projectId: string }` | `{ deletedProjectId: string, projects: ProjectSummary[] }` | `projects_changed` |
 | `scan_workspace_media` | `{ directory?: string, maxDepth?: number (0–8) }` *(defaults: `process.cwd()`, depth `3`, cap `100` files)* | `{ directory: string, count: number, files: ProbedMediaInfo[] }` | None |
 | `import_media` | `{ projectId?: string, filePaths: string[] }` | `{ projectId, imported: MediaAsset[], skipped: { filePath, reason }[], projectSummary }` | `project_updated`, `projects_changed` |
@@ -108,8 +108,8 @@ Registered with `registerAppTool` and `_meta: { ui: { visibility: ["app"] } }` s
 | :--- | :--- | :--- | :--- |
 | `app_get_state` | `{ projectId?: string }` | Full `BridgeStatePayload` | None |
 | `app_select_project` | `{ projectId: string }` | Full `BridgeStatePayload` | None |
-| `app_create_project` | `{ name?: string, aspectRatio?: AspectRatio, fps?: number, starterDemo?: boolean }` | Full `BridgeStatePayload` | `projects_changed` |
-| `app_delete_project` | `{ projectId: string }` | Full `BridgeStatePayload` *(auto-selects next project or seeds demo)* | `projects_changed` |
+| `app_create_project` | `{ name?: string, aspectRatio?: AspectRatio, fps?: number }` | Full `BridgeStatePayload` | `projects_changed` |
+| `app_delete_project` | `{ projectId: string }` | Full `BridgeStatePayload` *(auto-selects next project or creates a blank Untitled Project)* | `projects_changed` |
 | `app_apply_operations` | `{ projectId: string, operations: EditOperation[], summary?: string }` | Full `BridgeStatePayload & { createdClipIds, summary }` | `project_updated`, `projects_changed` |
 | `app_save_project` | `{ project: VideoProject, summary?: string }` | Full `BridgeStatePayload` | `project_updated`, `projects_changed` |
 | `app_undo` / `app_redo` | `{ projectId: string }` | Full `BridgeStatePayload` | `project_updated` |
